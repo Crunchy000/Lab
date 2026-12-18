@@ -15,14 +15,17 @@
 //!   the store. A request for a shard this node does not serve wakes that
 //!   shard's lease and waits up to 2 s for it; then it is answered `retry`.
 //! * **Group commit.** One group in flight per database (`db::shelf`);
-//!   batches that arrive meanwhile wait and form the next group.
+//!   batches that arrive meanwhile wait and form the next group. Each
+//!   database's groups are counted (`/status`) and told on the console at
+//!   most every 10 s.
 //! * **Health.** Its own TCP port (`health=`) answers `GET
 //!   /shard/N/health` 200 only while it serves shard N (the balancer's
 //!   check for shard N's target group), and `GET /status` with every
-//!   lease's line and the databases in memory.
+//!   lease's line and the databases, with their groups so far.
 //!
 //! The store's keys come from `AWS_ACCESS_KEY_ID` and
-//! `AWS_SECRET_ACCESS_KEY` (an `env=` file under its own `/secrets/T/`).
+//! `AWS_SECRET_ACCESS_KEY` (an `env=` file under its own `/secrets/T/`),
+//! or, with `keys=imds` on the store's URL, from the EC2 instance's role.
 
 #![no_std]
 #![no_main]
@@ -150,7 +153,39 @@ struct Entry {
     shelf: Option<Shelf>,
     queue: Vec<Waiting>,
     running: bool,
+    /// Its groups so far, and what their batches were answered.
+    tally: Tally,
+    /// The tally when the console last had it, and when (`now_us`).
+    told: (Tally, u64),
 }
+
+/// Groups, and their batches by answer.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    groups: u64,
+    ok: u64,
+    sql: u64,
+    retry: u64,
+    unknown: u64,
+}
+
+impl Tally {
+    fn since(&self, t: &Tally) -> Tally {
+        Tally { groups: self.groups - t.groups, ok: self.ok - t.ok, sql: self.sql - t.sql, retry: self.retry - t.retry, unknown: self.unknown - t.unknown }
+    }
+}
+
+impl core::fmt::Display for Tally {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} groups of {} batches: {} ok, {} sql, {} retry, {} unknown", self.groups, self.ok + self.sql + self.retry + self.unknown, self.ok, self.sql, self.retry, self.unknown)
+    }
+}
+
+/// How often a database's groups are told on the console: a line a group
+/// would be the limit (EC2's serial console takes about 2.4 KB a second,
+/// some 30 such lines, and the task waits for it once the core's ring is
+/// full). A group with an unknown outcome is told at once.
+const TELL_US: u64 = 10_000_000;
 
 struct State {
     store: Store,
@@ -379,7 +414,7 @@ async fn serve(st: Rc<State>, link: Link) {
     let reply = Rc::new(Reply::default());
     {
         let mut dbs = st.dbs.borrow_mut();
-        let e = dbs.entry(name.clone()).or_insert_with(|| Entry { shard, shelf: Some(Shelf::new(&name, st.cfg)), queue: Vec::new(), running: false });
+        let e = dbs.entry(name.clone()).or_insert_with(|| Entry { shard, shelf: Some(Shelf::new(&name, st.cfg)), queue: Vec::new(), running: false, tally: Tally::default(), told: (Tally::default(), now_us()) });
         e.shard = shard;
         e.queue.push(Waiting { batch, reply: reply.clone() });
         if !e.running {
@@ -423,17 +458,29 @@ async fn worker(st: Rc<State>, name: String) {
         if let Some(n) = shelf.note() {
             say(&format!("{name}: {n}"));
         }
-        let (mut ok, mut sql, mut retry, mut unknown) = (0, 0, 0, 0);
-        for a in &answers {
-            match a {
-                Answer::Results(_) => ok += 1,
-                Answer::Sql(_) => sql += 1,
-                Answer::Retry(_) => retry += 1,
-                Answer::Unknown(_) => unknown += 1,
+        let tell = {
+            let mut dbs = st.dbs.borrow_mut();
+            let e = dbs.get_mut(&name).unwrap();
+            let t = &mut e.tally;
+            t.groups += 1;
+            for a in &answers {
+                match a {
+                    Answer::Results(_) => t.ok += 1,
+                    Answer::Sql(_) => t.sql += 1,
+                    Answer::Retry(_) => t.retry += 1,
+                    Answer::Unknown(_) => t.unknown += 1,
+                }
             }
+            let (now, (then, at)) = (now_us(), e.told);
+            let new = e.tally.since(&then);
+            (new.unknown > 0 || now >= at + TELL_US).then(|| {
+                e.told = (e.tally, now);
+                format!("{new} in {} ms", (now - at) / 1000)
+            })
+        };
+        if let Some(t) = tell {
+            say(&format!("{name}: {t}; log at record {}", shelf.last().map_or(String::from("-"), |n| n.to_string())));
         }
-        let at = shelf.last().map_or(String::from("-"), |n| n.to_string());
-        say(&format!("{name}: a group of {}: {ok} ok, {sql} sql, {retry} retry, {unknown} unknown; log at record {at}", answers.len()));
         for (w, a) in waiting.iter().zip(answers) {
             w.reply.give(a);
         }
@@ -477,7 +524,7 @@ async fn health_check(st: Rc<State>, tcp: Tcp) {
             s.push('\n');
         }
         for (n, e) in st.dbs.borrow().iter() {
-            s.push_str(&format!("db {n}: shard {}, {}, {} waiting\n", e.shard, if e.shelf.as_ref().is_none_or(|x| x.is_open()) { "in memory" } else { "not loaded" }, e.queue.len()));
+            s.push_str(&format!("db {n}: shard {}, {}, {} waiting, {}\n", e.shard, if e.shelf.as_ref().is_none_or(|x| x.is_open()) { "in memory" } else { "not loaded" }, e.queue.len(), e.tally));
         }
         ("200 OK", s)
     } else {

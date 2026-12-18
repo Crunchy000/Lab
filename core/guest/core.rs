@@ -6233,9 +6233,9 @@ extern "C" fn guest_main() -> ! {
         Err(why) => fatal(&why),
     }
     println!("ok    clock: {}", arch::timer_init());
-    match arch::rtc_init() {
+    match arch::rtc_init(dtb()) {
         0 => println!("core: no real-time clock; CLOCK_REALTIME counts from boot"),
-        s => println!("ok    wall clock: {}, {s} s since the epoch at boot", arch::RTC),
+        s => println!("ok    wall clock: {}, {s} s since the epoch at boot", arch::rtc_name()),
     }
     describe_firmware();
     check_reserved();

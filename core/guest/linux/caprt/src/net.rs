@@ -451,6 +451,15 @@ impl Tcp {
         })
     }
 
+    /// Whether the connection is still open both ways (what is unread
+    /// aside).
+    pub fn open(&self) -> bool {
+        with(|st| {
+            let s = st.tcp(self.0);
+            s.state() == State::Established && s.may_send() && s.may_recv()
+        })
+    }
+
     /// Send no more (a FIN once what was written has gone).
     pub fn shutdown(&self) {
         with(|st| st.tcp(self.0).close());

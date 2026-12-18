@@ -246,15 +246,30 @@ groups a second is about $1.30 an hour. S3 Express One Zone writes cost
 about a quarter as much and answer in single-digit milliseconds.
 
 **Measured on AWS** (2026-12-18, eu-north-1a: the db task on the core on
-c7g.large, booted natively, its store reached through a signing relay on
-a helper in the same zone; p50 / p99 ms):
+c7g.large, booted natively, to its store straight over TLS with the
+instance role's keys; a load generator on a third instance in the zone;
+p50 / p99 ms, or commits a second):
 
 | | S3 Standard | S3 Express One Zone |
 |---|---|---|
-| a record's put (`If-None-Match: *`) | 33 / 78 | 8 / 10 |
-| a renewal (`If-Match`) | 42 / 89 | 8 / 9 |
-| a record's get (restore) | 24 / 62 | 5 / 6 |
-| a commit, one client, end to end | 37 / 66 | 11 / 31 |
+| a commit, one client, end to end | 35 / 54 | 9.4 / 10.7 |
+| commits a second: 1, 4, 16, 64 clients of one database | 28, 57, 139, 141 | 107, 259, 374, 360 |
+| commits a second: 8 databases, 8 clients each | 131 | 413 |
+| a commit just after a takeover | 35 / 43 | 9.1 / 31 |
+| a read (no call to the store) | 2.6 / 3.0 | 2.6 / 2.9 |
+| the first answer after the owner is cut off (lease 10 s) | about 10 s | about 10 s |
+
+Through a signing relay in the zone, which timed each call (earlier the
+same day): a record's put (`If-None-Match: *`) 33 / 78 on Standard and
+8 / 10 on Express; a renewal (`If-Match`) 42 / 89 and 8 / 9; a record's
+get (restore) 24 / 62 and 5 / 6. The Standard column is from a build
+that logged a console line per group, which on EC2 was the cap: the
+instance's serial console takes about 2.4 KB a second, some 30 such
+lines, and the task waits for it once the core's 64 KiB ring is full
+(the same build gave Express 56, 52, 133, 136 and 51 commits a second).
+The task now logs each database's groups every 10 s; Standard's figures
+past one client are lower bounds. TLS cost nothing measurable: connections are kept open, so a
+handshake is rare.
 
 Directory buckets take both conditional headers, and the races behave as
 on Standard (exactly one of four writers wins, the rest 412). But their
@@ -262,13 +277,23 @@ on Standard (exactly one of four writers wins, the rest 412). But their
 only prefixes ending in `/`; and they have no versioning, so the lease's
 history is not kept there. `s3cap` lists the whole prefix of a directory
 bucket (a name ending `--x-s3`) and drops what sorts up to `after`
-itself; it sorts every listing anyway. Directory buckets also take only
-HTTPS and their own session keys (`CreateSession`): to do.
+itself; it sorts every listing anyway. Directory buckets take only HTTPS,
+virtual-hosted at the zone's endpoint, with their own session keys:
+`s3cap` (with its `tls` feature, as the db task builds it) names the
+endpoint from the bucket, makes a session with `CreateSession` (signed as
+service `s3express`), signs every call with its keys and the
+`x-amz-s3session-token`, and makes a new one after four of its five
+minutes.
+
+On EC2 the core had no wall clock (no PL031 there), so certificates' dates
+and signatures could not be checked; the EFI loader now reads the
+firmware's clock (UEFI GetTime) and leaves it for the core. A node's keys
+come from its instance role (`keys=imds`), never from its image.
 
 **Still to come**, after these steps: deleting records older than the
 oldest kept snapshot, and old snapshots (retention); a database bigger
-than RAM; TLS to object storage (the store is reached over plain HTTP on
-the machines' own network, as for the code loader).
+than RAM; names for the store (a capability task looks up none: the
+endpoint is an address, resolved when the command line is written).
 
 ## The migration, step by step
 

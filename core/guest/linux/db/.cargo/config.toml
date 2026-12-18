@@ -8,3 +8,10 @@ rustflags = ["-C", "relocation-model=static", "-C", "link-arg=--image-base=0x480
 
 [target.x86_64-unknown-none]
 rustflags = ["-C", "relocation-model=static", "-C", "link-arg=--image-base=0x48000000"]
+
+# ring's C and assembly (s3cap's TLS): clang for the target (cc passes
+# --target), and LLVM's archiver.
+[env]
+CC_aarch64_unknown_none = "clang"
+AR_aarch64_unknown_none = "llvm-ar"
+CFLAGS_aarch64_unknown_none = "-ffreestanding -nostdlibinc -DRING_CORE_NOSTDLIBINC=1"

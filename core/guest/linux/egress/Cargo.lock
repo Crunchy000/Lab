@@ -27,6 +27,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "captls"
+version = "0.1.0"
+dependencies = [
+ "capabi",
+ "caprt",
+ "getrandom",
+ "ring",
+ "rustls",
+ "webpki-roots",
+]
+
+[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -85,9 +97,8 @@ version = "0.1.0"
 dependencies = [
  "capabi",
  "caprt",
+ "captls",
  "fetchproto",
- "getrandom",
- "ring",
  "rustls",
  "vstd",
  "webpki-roots",

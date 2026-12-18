@@ -201,11 +201,14 @@ if phase == 1:
     need(call("alpha", "/get", shard=0, k="x1")["row"] is None, "and none of its statements kept")
     r = call("alpha", "/batch", shard=0, ok=1, tag="y")
     need(r["ok"] and r["n"] == 3 and r["changes"] == [1, 1, 1] and call("alpha", "/get", shard=0, k="y3")["v"] == "z", "a batch that runs: all three kept", r)
-    before = len(re.findall(r"db: alpha: a group of", serial()))
+    def tally():  # alpha's groups and batches so far, from the status page
+        m = re.search(r"^db alpha: .*, (\d+) groups of (\d+) batches", health("/status")[1], re.M)
+        return (int(m[1]), int(m[2])) if m else (None, None)
+    g0, b0 = tally()
     r = call("alpha", "/together", shard=0, n=20)
     need(r["ok"] and r["answered"] == 20 and r["changes"] == 20, "twenty writes at once from one request: each answered", r)
-    groups = re.findall(r"db: alpha: a group of (\d+)", serial())[before:]
-    need(sum(map(int, groups)) == 20 and len(groups) < 20, f"in {len(groups)} groups, not 20 (group commit)", groups)
+    g1, b1 = tally()
+    need(None not in (g0, g1) and b1 - b0 == 20 and g1 - g0 < 20, f"in {None if None in (g0, g1) else g1 - g0} groups, not 20 (group commit)", (g0, b0, g1, b1))
     r = call("alpha", "/refused", shard=0)
     need(r["begin"] == "sql" and r["pragma"] == "sql" and r["attach"] == "sql", "BEGIN, a writable PRAGMA and ATTACH refused", r)
     r = call("alpha2", "/count", shard=0)

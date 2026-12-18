@@ -26,7 +26,7 @@ test = false
 required-features = ["task"]
 
 [features]
-task = ["dep:caprt", "dep:capabi", "dep:s3cap"]
+task = ["dep:caprt", "dep:capabi", "dep:s3cap", "s3cap/tls"]
 
 [profile.release]
 panic = "abort"
@@ -44,6 +44,11 @@ caprt = { path = "../caprt", optional = true }
 s3cap = { path = "../s3cap", optional = true }
 # Must match ../dbshard (and ../../Cargo.toml, tools/get-verus.sh).
 vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
+
+# s3cap's TLS (../captls): ring with `none` among the systems that take its
+# Linux assembly (../captls/ring.sh, which build.sh runs).
+[patch.crates-io]
+ring = { path = "../captls/ring-none" }
 
 [build-dependencies]
 cc = "1"

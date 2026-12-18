@@ -11,7 +11,9 @@
 //!    writes before then (the blob, the core's image);
 //! 2. copies the ACPI tables (the XSDT's, and the DSDT the FADT names) into
 //!    a blob at 0x4000_0000 (`hw::ACPI_MAGIC`), where the core reads them
-//!    in place of a device tree;
+//!    in place of a device tree and, after them, the firmware's clock
+//!    (GetTime, `hw::EFI_TIME_MAGIC`: an instance has no real-time clock
+//!    the core can read) and its memory map;
 //! 3. copies the core's ELF segments to where they are linked;
 //! 4. leaves boot services (ExitBootServices), cleans the data caches over
 //!    the core's memory to the point of coherency, turns the MMU and
@@ -134,7 +136,8 @@ struct BootServices {
 #[repr(C)]
 struct RuntimeServices {
     _hdr: TableHeader,
-    _time: [usize; 4],
+    get_time: extern "efiapi" fn(*mut EfiTime, *mut c_void) -> Status,
+    _time: [usize; 3],
     _set_virtual_address_map: usize,
     _convert_pointer: usize,
     get_variable: extern "efiapi" fn(*const u16, *const [u8; 16], *mut u32, *mut usize, *mut u8) -> Status,
@@ -142,6 +145,50 @@ struct RuntimeServices {
     set_variable: extern "efiapi" fn(*const u16, *const [u8; 16], u32, usize, *const u8) -> Status,
     _get_next_high_monotonic_count: usize,
     reset_system: extern "efiapi" fn(u32, Status, usize, *const u8) -> !,
+}
+
+/// EFI_TIME (UEFI 2.10 §8.3.1).
+#[repr(C)]
+#[derive(Default)]
+struct EfiTime {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    _pad1: u8,
+    nanosecond: u32,
+    /// Minutes: local time is UTC less this; 2047, unspecified (UTC here).
+    time_zone: i16,
+    _daylight: u8,
+    _pad2: u8,
+}
+
+/// The firmware's clock (`hw::EFI_TIME_MAGIC`), for a machine with no
+/// real-time clock the core can read itself (an AWS Graviton instance):
+/// `LABTIME1`, the seconds since the Unix epoch it read (u64), its
+/// nanoseconds (u64), and CNTVCT_EL0 just after (u64), in the 32 bytes
+/// before the memory map.
+const TIME_MAGIC: [u8; 8] = *b"LABTIME1";
+
+/// `t` as seconds since the Unix epoch, if it is a time from 2000 on.
+fn epoch_of(t: &EfiTime) -> Option<u64> {
+    let (y, m, d) = (t.year as i64, t.month as i64, t.day as i64);
+    if !(2000..10000).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) || t.hour > 23 || t.minute > 59 || t.second > 59 {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's), from 1970-01-01.
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + d - 1;
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    let mut s = days * 86400 + t.hour as i64 * 3600 + t.minute as i64 * 60 + t.second as i64;
+    if (-1440..=1440).contains(&t.time_zone) {
+        s += t.time_zone as i64 * 60;
+    }
+    u64::try_from(s).ok()
 }
 
 /// The boot count's variable: `LabCoreBoots`, under this loader's own
@@ -564,7 +611,30 @@ extern "efiapi" fn efi_main(image: *const c_void, st: *const SystemTable) -> Sta
     // The memory map goes into the blob after the tables
     // (`hw::EFI_MAP_MAGIC`): the one fetched last, whose key
     // ExitBootServices takes, is the map as boot services leave it.
-    let at = map_at(tables_end);
+    // The firmware's clock, then the memory map after it.
+    let at = map_at(tables_end) + 32;
+    {
+        let mut t = EfiTime::default();
+        let ok = (unsafe { &*u.st.runtime }.get_time)(&mut t, core::ptr::null_mut()) == SUCCESS;
+        let cnt: u64;
+        unsafe { core::arch::asm!("isb; mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack)) };
+        match epoch_of(&t).filter(|_| ok) {
+            Some(secs) => {
+                let r = &mut blob[at - 32..at];
+                r[..8].copy_from_slice(&TIME_MAGIC);
+                r[8..16].copy_from_slice(&secs.to_le_bytes());
+                r[16..24].copy_from_slice(&(t.nanosecond.min(999_999_999) as u64).to_le_bytes());
+                r[24..32].copy_from_slice(&cnt.to_le_bytes());
+                let mut line = *b"core-uefi: the firmware's clock: 0x0000000000000000 s since the epoch";
+                hex(&mut line[35..51], secs);
+                u.print(core::str::from_utf8(&line).unwrap_or(""));
+            }
+            None => {
+                blob[at - 32..at].fill(0);
+                u.print("core-uefi: the firmware has no clock (GetTime failed)");
+            }
+        }
+    }
     let room = BLOB_MAX.saturating_sub(at + 16);
     if room < 4096 {
         return u.fail("no room for the memory map after the ACPI tables");

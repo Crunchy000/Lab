@@ -3,7 +3,7 @@ name = "s3cap"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "An S3 client for capability tasks: PUT (plain or conditional, its ETag), GET, ListObjectsV2 (from a key on) and any call on an object or the bucket, path-style, signed with SigV4 over the verified SHA-256, on caprt's own TCP"
+description = "An S3 client for capability tasks: PUT (plain or conditional, its ETag), GET, ListObjectsV2 (from a key on) and any call on an object or the bucket, path-style, signed with SigV4 over the verified SHA-256, on caprt's own TCP, plain or (feature tls) HTTPS, with S3 Express One Zone's session keys"
 
 # Used by the log shipper (../logship), the deploy service (../deploy),
 # the code loader (../loader) and the objects task (../objects).
@@ -13,8 +13,14 @@ description = "An S3 client for capability tasks: PUT (plain or conditional, its
 [lib]
 test = false
 
+[features]
+# HTTPS (`endpoint=https://...`): rustls on ring through ../captls. A task
+# that turns it on patches ring as ../captls/Cargo.toml says.
+tls = ["dep:captls"]
+
 [dependencies]
 caprt = { path = "../caprt" }
+captls = { path = "../captls", optional = true }
 # The verified SHA-256 (../../../src/sha256.rs) for the requests' SigV4
 # signatures. Must match ../../Cargo.toml (and tools/get-verus.sh).
 vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }

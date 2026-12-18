@@ -195,6 +195,11 @@ pd:   .skip 4096 * 4
 pub const MACHINE: &str = "QEMU -M q35";
 /// The clock `rtc_init` reads, for the boot log.
 pub const RTC: &str = "the PC's real-time clock (CMOS)";
+
+/// The wall clock's source.
+pub fn rtc_name() -> &'static str {
+    RTC
+}
 /// Where a program runs, and how the other cores are started, for the log.
 pub const USER: &str = "ring 3";
 pub const CPU_ON: &str = "INIT and start-up messages from the local APIC";
@@ -1084,7 +1089,7 @@ unsafe fn cmos(reg: u8) -> u8 {
 /// less the time since boot. Returns the seconds read (0: no clock, or a
 /// date before 2000). Read twice until two readings agree, outside an
 /// update; BCD or binary and 12 or 24 hours as status register B says.
-pub fn rtc_init() -> u64 {
+pub fn rtc_init(_blob: &[u8]) -> u64 {
     let read = || unsafe {
         let mut spins = 0;
         while cmos(0x0a) & 0x80 != 0 && spins < 1_000_000 {
