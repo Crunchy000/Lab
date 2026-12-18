@@ -2,7 +2,8 @@
 //! checked here from a record of what each task was given, not from the
 //! table's own specs. Tasks: 0 the gateway, 1 a plain handler, 2 a
 //! template with runs 3 and 4, 5 another tenant's template with run 6, 7 a
-//! registry runner, 8 a stranger, 9 the egress task, 10 the objects task.
+//! registry runner, 8 a stranger, 9 the egress task, 10 the objects task,
+//! 11 the db task.
 //! Any sequence of connects (and tagged connects to the services), placements
 //! (`warm`, `bind`, `queue`, `refuse`, `oldest_queued`), accepts, reads,
 //! writes, polls, shutdowns, retirements and task ends, by any task, on any
@@ -21,24 +22,26 @@
 //!   the table names a registry relay) that reuses a retired one's slot
 //!   never gets a request made for the one before it, and `find` answers
 //!   only a task the listener grants, with a listener of that name;
-//! * a service's listener (the egress task's, the objects task's) is
+//! * a service's listener (the egress, objects or db task's) is
 //!   reached only by `connect_tagged` for that service (by any task: the
 //!   core counts those before it calls), never by name, by `connect`, or
 //!   for another service; the first bytes its acceptor reads are the tag,
 //!   and `tagged_of` counts the connecting ends each task holds to it.
 #![no_main]
 
-use core_fuzz::linktab::{Listener, Read, Table, ACCEPTOR, CONNECTOR, MAX_TAG, NOBODY, SVC_EGRESS, SVC_NONE, SVC_OBJECTS};
+use core_fuzz::linktab::{Listener, Read, Table, ACCEPTOR, CONNECTOR, MAX_TAG, NOBODY, SVC_DB, SVC_EGRESS, SVC_NONE, SVC_OBJECTS};
 use core_fuzz::Input;
 use libfuzzer_sys::fuzz_target;
 use std::collections::HashMap;
 
-const TASKS: u8 = 11;
-/// The egress task's listener (task 9's) and the objects task's (10's).
+const TASKS: u8 = 12;
+/// The egress task's listener (task 9's), the objects task's (10's) and
+/// the db task's (11's).
 const EGRESS: usize = 7;
 const OBJECTS: usize = 8;
+const DB: usize = 9;
 /// Each service: its kind, its listener, its task.
-const SERVICES: [(u8, usize, u8); 2] = [(SVC_EGRESS, EGRESS, 9), (SVC_OBJECTS, OBJECTS, 10)];
+const SERVICES: [(u8, usize, u8); 3] = [(SVC_EGRESS, EGRESS, 9), (SVC_OBJECTS, OBJECTS, 10), (SVC_DB, DB, 11)];
 
 /// What the record says of a link: who holds each end (if anyone), the
 /// listener it was made for, and the bytes written each way not yet read.
@@ -64,7 +67,7 @@ fuzz_target!(|data: &[u8]| {
     let mut t = Table::new(vec![0]);
     // 0: plain (task 1); 1: template 2's; 2, 3: runs 3 and 4's copies of it;
     // 4: template 5's; 5: run 6's copy; 6: runner 7's; 7: the egress
-    // task's (9); 8: the objects task's (10).
+    // task's (9); 8: the objects task's (10); 9: the db task's (11).
     t.add(Listener::new(b"plain".to_vec(), 1, vec![0]));
     t.add(Listener::new(b"api".to_vec(), 2, vec![0]));
     t.add(Listener::copy(b"api".to_vec(), 3, vec![0], 1));
@@ -74,16 +77,17 @@ fuzz_target!(|data: &[u8]| {
     t.add(Listener::runner(7, vec![0]));
     t.add(Listener::service(b"egress".to_vec(), 9, SVC_EGRESS));
     t.add(Listener::service(b"objects".to_vec(), 10, SVC_OBJECTS));
-    let mut owner = vec![1u8, 2, 3, 4, 5, 6, 7, 9, 10];
-    let mut template = vec![false, true, false, false, true, false, false, false, false];
+    t.add(Listener::service(b"db".to_vec(), 11, SVC_DB));
+    let mut owner = vec![1u8, 2, 3, 4, 5, 6, 7, 9, 10, 11];
+    let mut template = vec![false, true, false, false, true, false, false, false, false, false];
     // Names `find` may answer with (the copies and the runner are not found
     // by name), and the step each listener was last made at.
-    let mut names: Vec<Option<&[u8]>> = vec![Some(b"plain"), Some(b"api"), None, None, Some(b"other"), None, None, None, None];
-    let mut born = vec![0usize; 9];
+    let mut names: Vec<Option<&[u8]>> = vec![Some(b"plain"), Some(b"api"), None, None, Some(b"other"), None, None, None, None, None];
+    let mut born = vec![0usize; 10];
     // Each service's slot is still its listener (the registry has not made
     // one of its own there).
-    let mut live = [true, true];
-    const POOL: [&[u8]; 8] = [b"plain", b"api", b"other", b"reg-a", b"reg-b", b"", b"egress", b"objects"];
+    let mut live = [true, true, true];
+    const POOL: [&[u8]; 9] = [b"plain", b"api", b"other", b"reg-a", b"reg-b", b"", b"egress", b"objects", b"db"];
     let tpl = tpl_of();
     let home = vec![0u8; 16];
     let mut rec: HashMap<usize, L> = HashMap::new();
@@ -100,12 +104,13 @@ fuzz_target!(|data: &[u8]| {
         let side = if i.bool() { CONNECTOR } else { ACCEPTOR };
         match i.u8() % 15 {
             0 | 1 => {
-                let j = i.below(9);
+                let j = i.below(10);
                 let tm = j < owner.len() && template[j];
                 if let Some(id) = t.connect(caller, j, tm) {
                     assert!(j < owner.len() && caller == 0, "task {caller} connected to listener {j}, which does not grant it");
                     assert!(j != EGRESS || !live[0], "connect reached the egress task's listener");
                     assert!(j != OBJECTS || !live[1], "connect reached the objects task's listener");
+                    assert!(j != DB || !live[2], "connect reached the db task's listener");
                     // A number names a new link only once neither end of the
                     // old one is held.
                     if let Some(old) = rec.get(&id) {
@@ -132,7 +137,7 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             6 | 7 => {
-                let j = i.below(9);
+                let j = i.below(10);
                 if let Some(id) = t.accept(caller, j) {
                     let l = rec.get_mut(&id).expect("accepted a link never made");
                     assert!(l.holder[ACCEPTOR].is_none(), "link {id} accepted twice");
@@ -235,11 +240,13 @@ fuzz_target!(|data: &[u8]| {
             }
             14 => {
                 // A tagged link to a service (an outgoing request, an object
-                // call), or asked for no service or one with no listener.
-                let svc = i.below(4) as u8;
-                let j = match i.below(4) {
-                    0 => i.below(10),
+                // call, a database call), or asked for no service or one
+                // with no listener.
+                let svc = i.below(5) as u8;
+                let j = match i.below(5) {
+                    0 => i.below(11),
                     1 => EGRESS,
+                    2 => DB,
                     _ => OBJECTS,
                 };
                 let tag = i.some(MAX_TAG + 8).to_vec();

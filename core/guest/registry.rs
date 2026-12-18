@@ -5,7 +5,7 @@
 //! tenants, one a line:
 //!
 //! ```text
-//! NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [tenant_cpu=PCT] [task_cpu=PCT] [run_cpu_ms=MS] [fetch=N] [call=NAME,...] [obj=N] [tmp=KiB] [key=HEX] [code=GUEST] [env=PATH]... [dir=HOST::GUEST:ro]... ARG...
+//! NAME tenant=T [reuse=N] [pool=MiB] [layer=MiB] [tenant_cpu=PCT] [task_cpu=PCT] [run_cpu_ms=MS] [fetch=N] [call=NAME,...] [obj=N] [db=SHARD] [tmp=KiB] [key=HEX] [code=GUEST] [env=PATH]... [dir=HOST::GUEST:ro]... ARG...
 //! ```
 //!
 //! `code=GUEST` (an absolute path, `/app` say): the tenant's code comes from
@@ -32,6 +32,12 @@
 //! storage, through the machine's objects task (`obj_open`, counted as
 //! `fetch=` is); none without it. Every line with the same `tenant=` shares
 //! that space.
+//! `db=SHARD`: the function has its own SQL database (`SQLSHARD.md`), in
+//! shard SHARD (0 to 4095), and each request it serves may make
+//! `nr::DB_MAX` database calls through the machine's db task (`db_open`);
+//! none without it. The database is the function's alone, by its name;
+//! the shard is also in its host name (`NAME.sSHARD.DOMAIN`), which the
+//! balancer routes to the node holding that shard's lease.
 //!
 //! `tmp=KiB`: each run of the tenant has its own empty `/tmp` of up to
 //! that much, writable (`guest/tmp.rs`), gone when the run ends.
@@ -122,6 +128,8 @@ pub struct Entry {
     /// `obj=N`: the object calls each of its runs may make for each
     /// request it serves (`obj_open`; 0, none, if not given).
     pub obj: u32,
+    /// `db=SHARD`: its database's shard (`db_open`; none if not given).
+    pub db: Option<u32>,
     /// `tmp=KiB`: each run's ephemeral `/tmp` (0, none, if not given).
     pub tmp_kib: u32,
     /// Its layer's arguments.
@@ -311,7 +319,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
         if out.iter().any(|e| e.name == name) {
             return Err(alloc::format!("line {at}: {name} twice"));
         }
-        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: DEFAULT_POOL_MIB, layer_mib: DEFAULT_LAYER_MIB, env: Vec::new(), dirs: Vec::new(), tenant_cpu: None, task_cpu: None, run_cpu_ms: None, key: None, code: None, fetch: 0, call: Vec::new(), obj: 0, tmp_kib: 0, args: Vec::new() };
+        let mut e = Entry { name: String::from(name), tenant: 0, reuse: 1, pool_mib: DEFAULT_POOL_MIB, layer_mib: DEFAULT_LAYER_MIB, env: Vec::new(), dirs: Vec::new(), tenant_cpu: None, task_cpu: None, run_cpu_ms: None, key: None, code: None, fetch: 0, call: Vec::new(), obj: 0, db: None, tmp_kib: 0, args: Vec::new() };
         let mut tenant = None;
         for w in words {
             let num = |v: &str| v.parse::<u64>().ok().filter(|&x| x > 0).ok_or_else(|| alloc::format!("line {at}: {w} is not a number above 0"));
@@ -346,6 +354,8 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
                 }
             } else if let Some(v) = w.strip_prefix("obj=") {
                 e.obj = v.parse::<u32>().ok().filter(|&n| n <= crate::fetch::MAX_CAP).ok_or_else(|| alloc::format!("line {at}: obj={v} is not 0 to {}", crate::fetch::MAX_CAP))?;
+            } else if let Some(v) = w.strip_prefix("db=") {
+                e.db = Some(v.parse::<u32>().ok().filter(|&n| n < MAX_SHARDS).ok_or_else(|| alloc::format!("line {at}: db={v} is not a shard, 0 to {}", MAX_SHARDS - 1))?);
             } else if let Some(v) = w.strip_prefix("key=") {
                 e.key = Some(key_of(v).ok_or_else(|| alloc::format!("line {at}: key= is not a public key (120 hex digits)"))?);
             } else if let Some(v) = w.strip_prefix("code=") {
@@ -359,7 +369,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
             } else if let Some(v) = w.strip_prefix("dir=") {
                 e.dirs.push(crate::parse_dir(v).ok_or_else(|| alloc::format!("line {at}: dir={v}: give HOST::GUEST:ro, both absolute"))?);
             } else if w.contains('=') && e.args.is_empty() {
-                return Err(alloc::format!("line {at}: {w}: a tenant's words are tenant=, reuse=, pool=, layer=, tenant_cpu=, task_cpu=, run_cpu_ms=, fetch=, call=, obj=, tmp=, key=, code=, env= and dir=, then its arguments"));
+                return Err(alloc::format!("line {at}: {w}: a tenant's words are tenant=, reuse=, pool=, layer=, tenant_cpu=, task_cpu=, run_cpu_ms=, fetch=, call=, obj=, db=, tmp=, key=, code=, env= and dir=, then its arguments"));
             } else {
                 e.args.push(String::from(w));
             }
@@ -385,6 +395,10 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
 
 /// The most functions one line may name in `call=`.
 pub const MAX_CALL_NAMES: usize = 16;
+
+/// Shards a `db=` may name: 0 to 4095 (the db task's `shards=` is at most
+/// 4096).
+pub const MAX_SHARDS: u32 = 4096;
 
 // Each layer id's state, tenant, runs under way and generation: the
 // verified `regids::Ids`, under its own lock (taken last: nothing else is

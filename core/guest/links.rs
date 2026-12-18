@@ -49,7 +49,8 @@ pub struct Listener {
     pub runner: bool,
     /// A machine service's (`linktab::SVC_EGRESS`, the egress task's,
     /// reached by a run's `fetch_open`; `SVC_OBJECTS`, the objects
-    /// task's, by `obj_open`), never by name; `SVC_NONE` for any other.
+    /// task's, by `obj_open`; `SVC_DB`, the db task's, by `db_open`), never
+    /// by name; `SVC_NONE` for any other.
     pub svc: u8,
 }
 
@@ -235,7 +236,7 @@ pub fn connect(caller: u8, name: &[u8]) -> Connect {
 
 /// Task `caller`, a run its tenant lets reach service `svc` (the glue
 /// has counted this one, `cap.rs`), opens a link to that service's task
-/// (the egress task, the objects task), its first bytes `tag`, the core's
+/// (the egress task, the objects task, the db task), its first bytes `tag`, the core's
 /// word for who asks (verified `Table::connect_tagged`).
 pub fn service_connect(caller: u8, svc: u8, tag: &[u8]) -> Connect {
     let Some(mut t) = LINKS.lock() else { return Connect::NotAllowed };

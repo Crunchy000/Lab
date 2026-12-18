@@ -55,11 +55,24 @@ pub struct Shelf {
     prefix: String,
     cfg: Config,
     open: Option<Open>,
+    /// What happened worth a line in the task's log (a restore), for the
+    /// task to take (`note`).
+    note: Option<String>,
 }
 
 impl Shelf {
     pub fn new(name: &str, cfg: Config) -> Shelf {
-        Shelf { prefix: alloc::format!("db/{name}/"), cfg, open: None }
+        Shelf { prefix: alloc::format!("db/{name}/"), cfg, open: None, note: None }
+    }
+
+    /// The line to log about the last group, if any (a restore).
+    pub fn note(&mut self) -> Option<String> {
+        self.note.take()
+    }
+
+    /// The number of the last record in its log, if it is in memory.
+    pub fn last(&self) -> Option<u64> {
+        self.open.as_ref().map(|o| o.log.last())
     }
 
     /// Whether the database is in memory now.
@@ -89,10 +102,17 @@ impl Shelf {
             }
         }
         let (log, r) = Log::open(env, &self.prefix, epoch, self.cfg.log).await.map_err(|e| err(&e))?;
+        let snap = r.image.is_some();
         let mut bytes = r.image.unwrap_or_default();
         for p in &r.payloads {
             pages::apply(&mut bytes, p)?;
         }
+        self.note = Some(alloc::format!(
+            "restored under epoch {epoch}: {}, {} records after it, {} bytes",
+            if snap { alloc::format!("the snapshot at record {}", r.base) } else { "no snapshot".to_string() },
+            r.payloads.len(),
+            bytes.len()
+        ));
         let db = Db::open(bytes, self.cfg.limits)?;
         // Opening wrote nothing; start the record of changes clean anyway.
         let _ = pages::take(db.file());

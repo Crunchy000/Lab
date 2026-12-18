@@ -83,8 +83,9 @@ library both include.
 | 86 | `core_codewant(buf, len, *n)` | the code loader (`role=loader`) learns which registry tenants with `code=` want code (a request waits) and what code the core holds for each |
 | 87 | `core_code(line, head, files, len)` | the code loader hands registry tenant LINE its code (a version, the zip's SHA-256, its files); NOMEM over the loader's `heap=` share, INVAL for malformed files |
 | 88 | `fetch_open(*fd)` | a registry run's outgoing request: the connecting end of a link to the egress task (`role=egress`), the core's tag for the run's tenant already in it. NOTCAPABLE without `fetch=` on its tenant's line, DQUOT once this request has made its `fetch=`, BUSY with six open, AGAIN while the egress task's backlog is full (below, "Outgoing requests") |
+| 89 | `db_open(*fd)` | a registry run's database call: the connecting end of a link to the db task (`role=db`), the core's tag (the run's tenant, its function and its database's shard) already in it. NOTCAPABLE without `db=` on its line, DQUOT past 32 for this request, BUSY with six open, AGAIN while the db task's backlog is full (below, "Databases") |
 | 90 | `call_open(name, len, *fd)` | a run's call to another function, NAME, of its own tenant: the connecting end of a link to the egress task, which routes it to NAME; the core's tag (caller and NAME) already in it. NOTCAPABLE unless its tenant's line names NAME in `call=`, DQUOT past 32 for this request, BUSY with six open (calls and outgoing requests together), AGAIN while the egress task's backlog is full (below, "Calls between functions") |
-| 91 | `obj_open(*fd)` | a registry run's object call: the connecting end of a link to the objects task (`role=objects`), the core's tag for the run's tenant already in it; counted as `fetch_open` is, against its tenant's `obj=` (below, "Object storage"). 89 is kept for `db_open` |
+| 91 | `obj_open(*fd)` | a registry run's object call: the connecting end of a link to the objects task (`role=objects`), the core's tag for the run's tenant already in it; counted as `fetch_open` is, against its tenant's `obj=` (below, "Object storage") |
 
 Calls 64 to 72 are the ones WebAssembly has as instructions (memory.grow,
 atomics) or keeps for itself (a thread's stack). A native task needs them as
@@ -107,7 +108,7 @@ only a run of a registry tenant whose line says `fetch=N` gets anything
 but NOTCAPABLE. Call 90 is a run's call to another function (below), the
 same way: only a run of a registry tenant whose line says `call=` gets
 anything but NOTCAPABLE, and only for a name there. Call 91, an object call, is the same
-with `obj=N`. (89 is kept for the database's `db_open`, `SQLSHARD.md`.)
+with `obj=N`, and call 89, a database call, with `db=SHARD`.
 
 ## Ephemeral files
 
@@ -786,6 +787,61 @@ the ninth call of a request refused under `obj=8`, and a tenant without
 `obj=` refused. Not yet: ranged reads and streamed bodies (an object is
 held whole, up to `max_mib`), multipart uploads, a quota of bytes per
 tenant, and presigned URLs a function could hand its own clients.
+
+## Databases
+
+A function has its own SQL database (SQLite) as a Worker has a D1
+binding: `env.DB.prepare(sql).bind(...).all()`, `run()`, `first()`,
+`raw()` and `env.DB.batch([...])` in JavaScript (Python's comes next,
+`SQLSHARD.md`). No run holds the store's keys, a file, or a transaction
+across calls: each call is one batch on a link to the db task, which runs
+it on the function's database in memory and answers once its commit is in
+the database's log in object storage. `SQLSHARD.md` has the design: the
+shards, their leases, the log, failover and routing.
+
+* **Whose database.** `db=SHARD` on a registry function's line (0 to 4095)
+  gives it a database of its own, in that shard, and lets each request a
+  run serves make 32 database calls (`nr::DB_MAX`), at most six open at
+  once: the same verified count as `fetch=` (a third `fetch::Fetches` per
+  run), started again at each `sock_accept`. `db_open` opens a link to the
+  db task's listener (`SVC_DB`), which no task reaches by name or `link=`,
+  and the core writes its tag first, `LAB-DB/1 TENANT NAME SHARD`, from the
+  run's own registry line (`db_tag`; verified `connect_tagged`). The db
+  task trusts that tag and nothing the run writes about itself: the
+  database is `db/NAME/` in the store, so two functions of one tenant
+  have two databases.
+* **The call** (`guest/linux/db/src/wire.rs`): one per link,
+  HTTP/1.1-shaped so the runtimes read the answer as a `fetch()`'s. `POST
+  /` with a Content-Length and a JSON body, `{"batch": [{"sql", "params"},
+  ...]}`, 1 to 100 statements run as one transaction; the answer is
+  `{"results": [{"columns", "rows", "changes", "last_row_id"}, ...]}`
+  (200), or `{"error", "kind"}`: `sql` (400, the batch's own error, nothing
+  of it kept), `retry` (503, certainly not applied: this node does not hold
+  the shard now), `unknown` (504, the store did not confirm the commit). A
+  value is null, a number, text, or bytes as `{"blob": BASE64}`. The JS
+  binding tries a `retry` twice more, 250 ms apart, then throws a
+  `DbError` whose `kind` and `retryable` say which.
+* **The db task** (`guest/linux/db`, `role=db`, one on a node, its own TCP,
+  not a template or a clone, nor also the egress or objects task):
+
+  ```text
+  net=8091 abi=cap db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT shards=N node=NAME
+      [health=8091] [lease_ms=10000] [snap_every=1000] [max_mib=64] [steps_k=100000]
+      role=db tcp=own listen=NAME out=A.B.C.D:PORT env=/secrets/T/db.env
+  ```
+
+  It logs each group of commits (`NAME: a group of K: ... log at record
+  N`), each restore and each snapshot, never a statement or a value.
+
+`guest/db.sh` checks it from JS tenants against moto on the host, in two
+boots of a node on one bucket: rows written and read back, every kind of
+value, a batch that fails keeping none of its statements, twenty writes at
+once from one request answered in fewer groups than writes, BEGIN, a
+writable PRAGMA and ATTACH refused, two functions of one tenant with
+databases apart, the 33rd call of a request refused and a function without
+`db=` refused, each shard's health check; then a new node that takes the
+shards over once the first's leases lapse and restores every database
+from its snapshot and the records after it.
 
 ## wasi-libc, native
 

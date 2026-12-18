@@ -226,6 +226,30 @@ fn the_wire_round_trips() {
     let s = String::from_utf8(wire::encode_answer(&a)).unwrap();
     assert_eq!(s, r#"{"results":[{"changes":0,"columns":["one","b","h","n"],"last_row_id":0,"rows":[[1,{"blob":"AP8="},0.5,null]]}]}"#);
     assert_eq!(String::from_utf8(wire::encode_answer(&Answer::Retry("moved".into()))).unwrap(), r#"{"error":"moved","kind":"retry"}"#);
+    let h = String::from_utf8(wire::http_answer(&Answer::Retry("moved".into()))).unwrap();
+    assert_eq!(h, "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n20\r\n{\"error\":\"moved\",\"kind\":\"retry\"}\r\n0\r\n\r\n");
+}
+
+#[test]
+fn a_request_head_is_read_and_checked() {
+    let r = b"POST / HTTP/1.1\r\nContent-Length: 12\r\nx-y: z\r\n\r\n{\"batch\":[]}";
+    assert_eq!(wire::request_head(r), Some(Ok((r.len() - 12, 12))));
+    // Not all of it yet: wait.
+    for n in 0..r.len() - 12 {
+        assert_eq!(wire::request_head(&r[..n]), None, "{n}");
+    }
+    for bad in [
+        &b"GET / HTTP/1.1\r\ncontent-length: 1\r\n\r\n"[..],
+        b"POST /x HTTP/1.1\r\ncontent-length: 1\r\n\r\n",
+        b"POST / HTTP/1.1\r\n\r\n",
+        b"POST / HTTP/1.1\r\ncontent-length: -1\r\n\r\n",
+        b"POST / HTTP/1.1\r\ncontent-length: 1\r\ncontent-length: 1\r\n\r\n",
+        b"POST / HTTP/1.1\r\ncontent-length: 1\r\ntransfer-encoding: chunked\r\n\r\n",
+        b"POST / HTTP/1.1\r\nno colon\r\n\r\n",
+    ] {
+        assert!(matches!(wire::request_head(bad), Some(Err(_))), "{}", String::from_utf8_lossy(bad));
+    }
+    assert!(matches!(wire::request_head(&[b'a'; wire::MAX_HEAD + 1]), Some(Err(_))));
 }
 
 // -------------------------------------------------- the shelf on the store
@@ -319,4 +343,54 @@ fn an_unanswered_commit_is_unknown_and_reopening_finds_it() {
     store.0.borrow_mut().down = false;
     let g = block_on(a.group(&store, 1, &[vec![q("SELECT count(*) FROM t")]], || true));
     assert_eq!(results(&g[0])[0].rows, vec![vec![Value::Int(1)]]);
+}
+
+/// Random and mutated requests: the head and the batch are read without a
+/// panic, and a head taken is one the request really has.
+#[test]
+fn random_requests_never_panic() {
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let good = br#"POST / HTTP/1.1
+content-length: 63
+
+{"batch":[{"sql":"SELECT ?","params":[1,"x",{"blob":"AA=="}]}]}"#
+        .iter()
+        .flat_map(|&c| if c == b'\n' { vec![b'\r', b'\n'] } else { vec![c] })
+        .collect::<Vec<u8>>();
+    let (at, len) = wire::request_head(&good).unwrap().unwrap();
+    assert_eq!(wire::parse_request(&good[at..at + len]).unwrap().len(), 1);
+    for _ in 0..1_000_000 {
+        let mut b = good.clone();
+        match next() % 4 {
+            0 => {
+                let n = (next() % 96) as usize;
+                b = (0..n).map(|_| next() as u8).collect();
+            }
+            _ => {
+                for _ in 0..1 + next() % 4 {
+                    let i = (next() as usize) % b.len().max(1);
+                    match next() % 3 {
+                        0 if !b.is_empty() => b[i] = next() as u8,
+                        1 if !b.is_empty() => {
+                            b.remove(i);
+                        }
+                        _ => b.insert(i.min(b.len()), next() as u8),
+                    }
+                }
+            }
+        }
+        if let Some(Ok((at, len))) = wire::request_head(&b) {
+            assert!(at <= b.len() && b[..at].ends_with(b"\r\n\r\n"));
+            if at + len <= b.len() {
+                let _ = wire::parse_request(&b[at..at + len]);
+            }
+        }
+        let _ = wire::parse_request(&b);
+    }
 }

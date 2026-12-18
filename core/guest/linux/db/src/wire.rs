@@ -1,10 +1,16 @@
 //! What a run and the db task say to each other over a `db_open` link,
-//! after the core's tag line: one JSON request, one JSON answer.
+//! after the core's tag line: one request, one answer, each a JSON body
+//! in the shape of HTTP/1.1 (as an object call's), so a runtime's own
+//! code for its outgoing requests reads the answer. The link ends with
+//! the answer.
 //!
 //! ```text
-//! request  {"batch": [{"sql": "INSERT INTO t VALUES (?, ?)", "params": [1, "x"]}, ...]}
-//! answer   {"results": [{"columns": [...], "rows": [[...]], "changes": 1, "last_row_id": 7}, ...]}
-//!          {"error": "statement 2: no such table: u", "kind": "sql"}
+//! request  POST / HTTP/1.1\r\ncontent-length: N\r\n\r\n
+//!          {"batch": [{"sql": "INSERT INTO t VALUES (?, ?)", "params": [1, "x"]}, ...]}
+//! answer   HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n
+//!          {"results": [{"columns": [...], "rows": [[...]], "changes": 1, "last_row_id": 7}, ...]}
+//!          (400) {"error": "statement 2: no such table: u", "kind": "sql"}
+//!          (503) {"error": "...", "kind": "retry"}   (504) {"error": "...", "kind": "unknown"}
 //! ```
 //!
 //! A value is `null`, a number (an integer when it is one), a string, or a
@@ -31,6 +37,56 @@ pub enum Answer {
     Sql(String),
     Retry(String),
     Unknown(String),
+}
+
+/// The most bytes of a request's head.
+pub const MAX_HEAD: usize = 4096;
+
+/// A request's head, from the bytes read so far: `None`, not all of it
+/// yet; else where its body starts and how long the body is, or why the
+/// head is refused. Only `POST /` with a `content-length`.
+pub fn request_head(b: &[u8]) -> Option<Result<(usize, usize), String>> {
+    let Some(end) = b.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if b.len() > MAX_HEAD { Some(Err("the request's head is too long".into())) } else { None };
+    };
+    if end > MAX_HEAD {
+        return Some(Err("the request's head is too long".into()));
+    }
+    let Ok(head) = core::str::from_utf8(&b[..end]) else { return Some(Err("the request's head is not text".into())) };
+    let mut lines = head.split("\r\n");
+    if lines.next() != Some("POST / HTTP/1.1") {
+        return Some(Err("a request is POST / HTTP/1.1".into()));
+    }
+    let mut len = None;
+    for l in lines {
+        let Some((k, v)) = l.split_once(':') else { return Some(Err("a field without a colon".into())) };
+        if k.eq_ignore_ascii_case("content-length") {
+            match v.trim().parse::<usize>() {
+                Ok(n) if len.is_none() => len = Some(n),
+                _ => return Some(Err("a bad content-length".into())),
+            }
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+            return Some(Err("give a content-length, not a transfer-encoding".into()));
+        }
+    }
+    Some(len.map(|n| (end + 4, n)).ok_or_else(|| "no content-length".into()))
+}
+
+/// An answer as the run reads it: its status, then the JSON in one chunk
+/// (a runtime reads every service's answer as the egress task gives an
+/// origin's: chunked).
+pub fn http_answer(a: &Answer) -> Vec<u8> {
+    let status = match a {
+        Answer::Results(_) => "200 OK",
+        Answer::Sql(_) => "400 Bad Request",
+        Answer::Retry(_) => "503 Service Unavailable",
+        Answer::Unknown(_) => "504 Gateway Timeout",
+    };
+    let body = encode_answer(a);
+    let mut v = alloc::format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n", body.len()).into_bytes();
+    v.extend_from_slice(&body);
+    v.extend_from_slice(b"\r\n0\r\n\r\n");
+    v
 }
 
 pub fn parse_request(b: &[u8]) -> Result<Vec<Stmt>, String> {

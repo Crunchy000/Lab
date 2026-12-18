@@ -296,6 +296,14 @@ pub fn obj_open() -> Result<u32, Errno> {
     Ok(fd)
 }
 
+/// A database call: the connecting end of a link to the db task
+/// (`db_open`), its tag already written by the core.
+pub fn db_open() -> Result<u32, Errno> {
+    let mut fd: u32 = 0;
+    ok(unsafe { call(nr::DB_OPEN, &[&mut fd as *mut u32 as u64]) })?;
+    Ok(fd)
+}
+
 /// The descriptor of this task's own TCP frames (`tcp=own`).
 pub fn net_open() -> Result<u32, Errno> {
     let mut fd: u32 = 0;

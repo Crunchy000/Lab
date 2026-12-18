@@ -1,0 +1,259 @@
+#!/usr/bin/env bash
+# Functions' own SQL databases (db_open, SQLSHARD.md): JS registry
+# tenants running batches on their own database through the node's db
+# task (linux/db, role=db), which holds each shard's lease in
+# S3-compatible object storage (moto, on the host) and writes every
+# commit to the database's log there before it answers. Two boots of one
+# node on the same bucket: the second is a new node (its own name), which
+# takes the shards once the first's leases run out and restores each
+# database from the store.
+#
+#   alpha  tenant=20 db=0     alpha2 tenant=20 db=0 (a database of its own)
+#   beta   tenant=21 db=1     gamma  tenant=22 (no db=: none)
+#   the db task: tenant 7, s3://lab/sql, shards=2, lease_ms=3000,
+#   snap_every=5, its keys in /secrets/7/db.env, health on port 8091
+#
+# Checks, in the first boot: a table made, rows written and read (first(),
+# first(col), raw()); every kind of value back as it went in (an integer,
+# a real, text, bytes, null, a boolean as 1); a batch is one transaction
+# (one that fails keeps none of its statements); twenty writes at once
+# from one request all answered, in fewer groups than writes (group
+# commit); BEGIN, a writable PRAGMA and ATTACH refused; alpha2, another
+# function of the same tenant, has a database of its own; beta's database
+# in shard 1; the 33rd call in a request refused, 32 again in the next;
+# gamma refused; each shard's health check 200 on this node, 404 for a
+# shard there is not; the store holds each shard's lease and each
+# database's log and a snapshot, under sql/ only, nothing for gamma. In
+# the second: the same rows, read through a new node that took the
+# shards over (a new epoch) and restored each database from its snapshot
+# and the records after it; a write there, kept.
+set -euo pipefail
+cd "$(dirname "$0")"
+moto="${DB_MOTO:-${OBJECTS_MOTO:-$(command -v moto_server || echo /tmp/moto/bin/moto_server)}}"
+[ -x "$moto" ] || { echo "FAIL  no moto_server (pip install 'moto[server]', or set DB_MOTO)"; exit 1; }
+cargo build --release --features isolation -q
+linux/jsrt/build.sh linux/jsrt/test/app.js
+(cd linux/relay && cargo build --release -q)
+linux/db/build.sh >/dev/null
+js=linux/jsrt/target/aarch64-unknown-none/release/jsrt
+relay=linux/relay/target/aarch64-unknown-none/release/relay
+dbt=linux/db/target/aarch64-unknown-none/release/db
+tmp="$(mktemp -d)"
+qpid=
+mpid=
+log=
+trap 'kill $qpid $mpid 2>/dev/null || true; [ -n "${SHOW_LOG:-}" ] && [ -n "$log" ] && cat "$log"; rm -rf "$tmp"' EXIT
+
+s3port="$(./port.sh)"
+"$moto" -H 127.0.0.1 -p "$s3port" > "$tmp/moto.log" 2>&1 &
+mpid=$!
+for _ in $(seq 100); do
+  python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', $s3port), 0.5)" 2>/dev/null && break
+  sleep 0.2
+done
+# The bucket (moto takes any signature).
+python3 - "$s3port" <<'PY'
+import http.client, sys
+c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=30)
+c.request("PUT", "/lab", headers={"Authorization": "AWS4-HMAC-SHA256 Credential=dbkey/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=0"})
+r = c.getresponse()
+assert r.status == 200, (r.status, r.read())
+PY
+
+fail() {
+  echo "FAIL  $1"
+  echo "--- serial log, last 80 lines"
+  tail -n 80 "$log"
+  exit 1
+}
+
+root="$tmp/root"
+mkdir -p "$root/etc" "$root/srv/app" "$root/secrets/7"
+cp -r linux/rootfs/. "$root/"
+cp linux/jsrt/test/db.js "$root/srv/app/app.js"
+{
+  echo "# NAME tenant=T [db=SHARD] ... ARGS..."
+  echo "alpha tenant=20 db=0 dir=/srv/app::/app:ro jsrt"
+  echo "alpha2 tenant=20 db=0 dir=/srv/app::/app:ro jsrt"
+  echo "beta tenant=21 db=1 dir=/srv/app::/app:ro jsrt"
+  echo "gamma tenant=22 dir=/srv/app::/app:ro jsrt"
+} > "$root/etc/tenants"
+printf 'AWS_ACCESS_KEY_ID=dbkey\nAWS_SECRET_ACCESS_KEY=dbsecret0123456789\n' > "$root/secrets/7/db.env"
+tar --format=ustar --owner=0 --group=0 -C "$root" -cf "$tmp/root.tar" .
+
+# One boot: the gateway, the JS runtime from the registry (a builder, two
+# runners) and the db task; then the checks of phase PHASE.
+boot() {
+  local phase=$1
+  log="$tmp/boot$phase.log"
+  port="$(./port.sh)"
+  hport="$(./port.sh)"
+  printf '%s\0' "abi=cap relay 8080 * lambda=8080 tenant=9 slot=8+4 core=0 link=@rt restarts=0" > "$tmp/cmd0"
+  printf '%s\0' "abi=cap relay 8080 * lambda=8080 tenant=9 slot=8+4 core=1 link=@rt restarts=0" > "$tmp/cmd1"
+  printf '%s\0' "abi=cap tenant=6 slot=0+8 template=rt shared=1 pool=64 tenants=/etc/tenants jsrt" > "$tmp/cmd2"
+  printf '%s\0' "abi=cap tenant=6 slot=0+8 builder=rt core=0" > "$tmp/cmd3"
+  printf '%s\0' "abi=cap tenant=6 slot=0+8 runner=rt core=0" > "$tmp/cmd4"
+  printf '%s\0' "abi=cap tenant=6 slot=0+8 runner=rt core=1" > "$tmp/cmd5"
+  # The db task: its own TCP (its health port, and the store's one
+  # address, out=, which the core checks), the store's keys in its own
+  # tenant's secrets.
+  printf '%s\0' "net=8091 abi=cap db s3://lab/sql?endpoint=10.0.2.2:$s3port shards=2 node=node$phase lease_ms=3000 snap_every=5 max_mib=8 role=db tenant=7 slot=12+4 core=1 tcp=own listen=db out=10.0.2.2:$s3port env=/secrets/7/db.env" > "$tmp/cmd6"
+  local loaders=()
+  for k in 0 1 2 3 4 5 6; do
+    loaders+=(-device "loader,file=$tmp/cmd$k,addr=$(printf '0x%x' $((0x46ff0000 + k * 0x1000))),force-raw=on")
+  done
+  timeout 400 "${QEMU_AARCH64:-qemu-system-aarch64}" -M virt,highmem-ecam=off -cpu cortex-a57 -m 1024M -smp 2 -display none \
+    -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
+    -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
+    -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
+    -device "loader,file=$js,addr=0x47000000,force-raw=on" \
+    -device "loader,file=$relay,addr=0x47800000,force-raw=on" \
+    -device "loader,file=$dbt,addr=0x47c00000,force-raw=on" \
+    -device "loader,file=$tmp/root.tar,addr=0x46000000,force-raw=on" \
+    "${loaders[@]}" \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080,hostfwd=tcp:127.0.0.1:$hport-:8091" -device virtio-net-pci,romfile=,netdev=n0 &
+  qpid=$!
+  python3 - "$phase" "$port" "$hport" "$log" "$s3port" < "$tmp/check.py" || fail "the database checks of boot $phase failed"
+  kill $qpid 2>/dev/null || true
+  wait $qpid 2>/dev/null || true
+  qpid=
+  grep -aq -- "ok    db: process 6 takes the database calls of tenants with db=" "$log" || fail "the db task was not set up"
+  grep -aq "abi=cap: a system call outside" "$log" && fail "a sandboxed task made a call outside the capability ABI"
+  grep -aq "^FAIL" "$log" && fail "the core reported a failure"
+  return 0
+}
+
+cat > "$tmp/check.py" <<'PY'
+import http.client, json, re, sys, time, urllib.parse
+phase, port, hport, log, s3port = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+
+def call(fn, route, timeout=120, shard=None, **q):
+    # The shard is in the host name (SQLSHARD.md, "Routing"); the gateway
+    # takes the function from the first label.
+    host = f"{fn}.s{shard}.example" if shard is not None else f"{fn}.example"
+    t0 = time.time()
+    while True:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        c.request("GET", f"{route}?{urllib.parse.urlencode(q)}", headers={"Host": host})
+        r = c.getresponse()
+        b = r.read()
+        assert r.status == 200, (fn, route, q, r.status, b)
+        j = json.loads(b)
+        # Retryable: this node does not hold the shard yet (a new node
+        # waits for the old one's lease to run out).
+        if j.get("retryable") and time.time() - t0 < 60:
+            time.sleep(0.5)
+            continue
+        return j
+
+def health(path):
+    c = http.client.HTTPConnection("127.0.0.1", hport, timeout=10)
+    c.request("GET", path)
+    r = c.getresponse()
+    return r.status, r.read().decode()
+
+def serial():
+    with open(log, "rb") as f:
+        return f.read().decode("utf-8", "replace")
+
+def need(cond, what, extra=""):
+    if not cond:
+        print(str(extra)[-3000:])
+        raise SystemExit(f"FAIL  {what}")
+    print(f"ok    db (boot {phase}): {what}")
+
+def stored():
+    c = http.client.HTTPConnection("127.0.0.1", s3port, timeout=30)
+    c.request("GET", "/lab?list-type=2&max-keys=1000", headers={"Authorization": "AWS4-HMAC-SHA256 Credential=dbkey/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=0"})
+    r = c.getresponse()
+    b = r.read()
+    assert r.status == 200, (r.status, b)
+    return sorted(re.findall(r"<Key>([^<]+)</Key>", b.decode()))
+
+t0 = time.time()
+while True:
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        c.request("GET", "/", headers={"Host": "nope.example"})
+        c.getresponse().read()
+        break
+    except (OSError, http.client.HTTPException):
+        if time.time() - t0 > 180:
+            raise SystemExit("the gateway never answered")
+        time.sleep(0.5)
+
+if phase == 1:
+    r = call("alpha", "/setup", shard=0)
+    need(r["ok"], "a table made", r)
+    r = call("alpha", "/put", shard=0, k="a", v="apple")
+    need(r["ok"] and r["meta"]["changes"] == 1 and r["meta"]["last_row_id"] == 1, "a row written: its changes and row id", r)
+    call("alpha", "/put", shard=0, k="b", v="banana")
+    r = call("alpha", "/get", shard=0, k="a")
+    need(r["row"] == {"k": "a", "v": "apple"} and r["v"] == "apple", "read back with first() and first(column)", r)
+    need(call("alpha", "/get", shard=0, k="zzz")["row"] is None, "first() of no rows: null")
+    r = call("alpha", "/raw", shard=0)
+    need(r["raw"] == [["k", "v"], ["a", "apple"], ["b", "banana"]], "raw() with its column names", r)
+    r = call("alpha", "/types", shard=0)
+    need(r["i"] == -42 and r["r"] == 2.5 and r["s"] == "héllo ✓" and r["b"] == [0, 1, 2, 254, 255] and r["bIsBytes"] and r["tb"] == "blob" and r["n"] is None and r["f"] == 1,
+         "every kind of value back as it went in (bytes as a blob)", r)
+    r = call("alpha", "/batch", shard=0, ok=0, tag="x")
+    need(not r["ok"] and r["kind"] == "sql" and "UNIQUE" in r["error"], "a batch whose third statement fails: an error", r)
+    need(call("alpha", "/get", shard=0, k="x1")["row"] is None, "and none of its statements kept")
+    r = call("alpha", "/batch", shard=0, ok=1, tag="y")
+    need(r["ok"] and r["n"] == 3 and r["changes"] == [1, 1, 1] and call("alpha", "/get", shard=0, k="y3")["v"] == "z", "a batch that runs: all three kept", r)
+    before = len(re.findall(r"db: alpha: a group of", serial()))
+    r = call("alpha", "/together", shard=0, n=20)
+    need(r["ok"] and r["answered"] == 20 and r["changes"] == 20, "twenty writes at once from one request: each answered", r)
+    groups = re.findall(r"db: alpha: a group of (\d+)", serial())[before:]
+    need(sum(map(int, groups)) == 20 and len(groups) < 20, f"in {len(groups)} groups, not 20 (group commit)", groups)
+    r = call("alpha", "/refused", shard=0)
+    need(r["begin"] == "sql" and r["pragma"] == "sql" and r["attach"] == "sql", "BEGIN, a writable PRAGMA and ATTACH refused", r)
+    r = call("alpha2", "/count", shard=0)
+    need(not r["ok"] and "no such table" in r["error"], "alpha2, another function of tenant 20: a database of its own, without alpha's table", r)
+    call("alpha2", "/setup", shard=0)
+    call("alpha2", "/put", shard=0, k="a", v="alpha2's")
+    need(call("alpha2", "/get", shard=0, k="a")["v"] == "alpha2's" and call("alpha", "/get", shard=0, k="a")["v"] == "apple", "each keeps its own rows")
+    call("beta", "/setup", shard=1)
+    call("beta", "/put", shard=1, k="b", v="beta in shard 1")
+    need(call("beta", "/get", shard=1, k="b")["v"] == "beta in shard 1", "beta's database, in shard 1")
+    for _ in range(2):
+        r = call("alpha", "/many", shard=0, n=34)
+        need(r["ok"] == 32 and r["failed"] == 2 and "32" in (r["error"] or ""), "alpha's 33rd call in a request refused, 32 again in the next", r)
+    r = call("gamma", "/count")
+    need(not r["ok"] and "no db=" in r["error"], "gamma (no db=) refused", r)
+    for s in (0, 1):
+        st, b = health(f"/shard/{s}/health")
+        need(st == 200 and f"serving shard {s}" in b, f"shard {s}'s health check: 200 on this node", (st, b))
+    st, b = health("/shard/7/health")
+    need(st == 404, "a shard there is not: 404", (st, b))
+    st, b = health("/status")
+    need(st == 200 and "alpha" in b, "the status page names the databases in memory", b)
+    keys = stored()
+    need(all(k.startswith("sql/") for k in keys), "everything in the store under sql/", keys)
+    need("sql/shard/0000/lease" in keys and "sql/shard/0001/lease" in keys, "each shard's lease", keys)
+    need(any(k.startswith("sql/db/alpha/log/") for k in keys) and any(k.startswith("sql/db/alpha2/log/") for k in keys) and any(k.startswith("sql/db/beta/log/") for k in keys), "each database's log", keys)
+    need(any(k.startswith("sql/db/alpha/snap/") for k in keys), "alpha's snapshot (snap_every=5)", keys)
+    need(not any("gamma" in k for k in keys), "nothing for gamma")
+    out = serial()
+    need(re.search(r"db: alpha: a snapshot at record \d+", out), "the db task logs its snapshots", out[-2000:])
+    n = call("alpha", "/count", shard=0)
+    open(sys.argv[4] + ".count", "w").write(json.dumps(n))
+else:
+    t1 = time.time()
+    r = call("alpha", "/count", shard=0)
+    need(r["ok"] and r["n"] == 25, f"alpha's rows read through the new node after it took shard 0 ({time.time() - t1:.1f} s)", r)
+    need(call("alpha", "/get", shard=0, k="t19")["v"] == "together 19" and call("alpha", "/get", shard=0, k="y3")["v"] == "z", "the same rows as written")
+    need(call("alpha", "/types", shard=0)["b"] == [0, 1, 2, 254, 255], "and blobs")
+    need(call("alpha2", "/get", shard=0, k="a")["v"] == "alpha2's" and call("beta", "/get", shard=1, k="b")["v"] == "beta in shard 1", "alpha2's and beta's too")
+    out = serial()
+    m = re.search(r"db: alpha: restored under epoch (\d+): the snapshot at record \d+, \d+ records after it", out)
+    need(m and int(m.group(1)) >= 2, f"alpha restored from its snapshot and the records after it, under a new epoch ({m and m.group(1)})", out[-3000:])
+    call("alpha", "/put", shard=0, k="after", v="written by the second node")
+    need(call("alpha", "/get", shard=0, k="after")["v"] == "written by the second node", "a write on the new node, kept")
+    st, b = health("/status")
+    need(st == 200, "the status page", b)
+PY
+
+boot 1
+boot 2
+echo "ok    db: JS functions' own SQL databases through the db task, each commit stored before it is answered, leases and logs in object storage, restored by a new node"

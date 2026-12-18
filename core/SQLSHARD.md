@@ -209,8 +209,9 @@ task already reads every lease.
 **Python and JavaScript** get a batch API in the shape of D1's: a call
 runs a list of statements with their parameters as one transaction and
 returns each one's rows, so no transaction is held open across round
-trips. The wire between a run and the db task is parsed by a small no-std
-crate, fuzzed as `fetchproto` is.
+trips. The wire between a run and the db task (`db/src/wire.rs`) is a
+request head read strictly, then JSON; its tests throw a million random
+and mutated requests at it.
 
 **Routing.** One ALB target group per shard, every node registered in
 each, the health check on port 8091 at `/shard/N/health` (interval 5 s,
@@ -256,12 +257,18 @@ the machines' own network, as for the code loader).
    leases and the health port; its database side tested on the host, the
    task built for the core (`s3cap`'s ETags and `start-after` came with
    the objects task). Run on QEMU with step 3, when a run can reach it.
-3. [ ] `db_open` (call 89) in the core, the `db=` key on a registry line,
-   the tag, the proofs and fuzzers; the egress task routing calls to a
-   callee whose shard another node holds; the db task on QEMU against moto.
-4. [ ] The batch API for Python and JavaScript, end to end on QEMU.
-5. [ ] The AWS driver: a target group per shard, health checks on 8091,
+3. [x] `db_open` (call 89) in the core, the `db=` key on a registry line,
+   the tag, the fuzzers; JavaScript's `env.DB` (D1's shape); the db task
+   on QEMU against moto, a second node taking the shards over and
+   restoring every database (`guest/db.sh`). The wire between a run and
+   the db task is HTTP/1.1-shaped (`POST /` with a JSON body, the answer
+   chunked), so the runtimes read it with the parser they use for
+   `fetch()`, which is already fuzzed.
+4. [ ] The egress task routing calls to a callee whose shard another node
+   holds, through the balancer to `CALLEE.sN.DOMAIN`.
+5. [ ] The batch API for Python, end to end on QEMU.
+6. [ ] The AWS driver: a target group per shard, health checks on 8091,
    one `*.sN.DOMAIN` rule per shard.
-6. [ ] Remove `sqlrep`'s node-to-node replication (TCP and gRPC
+7. [ ] Remove `sqlrep`'s node-to-node replication (TCP and gRPC
    transports, promotion, write-all, forwarding) and its CI job, keeping
    what moved: the restore drills' ideas.

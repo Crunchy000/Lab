@@ -201,7 +201,15 @@ pub fn obj_open() -> Result<c_int, u64> {
     service_open(91)
 }
 
-/// `fetch_open` or `obj_open` (call `nr`).
+/// The capability ABI's `db_open` (capabi/src/nr.rs DB_OPEN, 89): the
+/// connecting end of a link to the machine's db task, for one batch on
+/// this function's own database, non-blocking; else the WASI errno, as
+/// `fetch_open`'s (NOTCAPABLE: no `db=`).
+pub fn db_open() -> Result<c_int, u64> {
+    service_open(89)
+}
+
+/// `fetch_open`, `obj_open` or `db_open` (call `nr`).
 fn service_open(nr: u64) -> Result<c_int, u64> {
     let mut fd: u32 = 0;
     let p = &mut fd as *mut u32 as u64;

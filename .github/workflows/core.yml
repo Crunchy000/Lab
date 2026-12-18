@@ -447,9 +447,10 @@ jobs:
     # clone-bench.sh), and outgoing requests from Python and JS tenants
     # (fetch.sh). The interpreter is cached on its inputs (about 6 minutes
     # without). Then object storage from tenants through the objects task
-    # (objects.sh), on an S3 emulator.
+    # (objects.sh), and functions' own databases through the db task
+    # (db.sh), on an S3 emulator.
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 80
     defaults:
       run:
         working-directory: core
@@ -487,6 +488,8 @@ jobs:
         run: python3 -m venv /tmp/moto && /tmp/moto/bin/pip install -q 'moto[server]'
       - name: Object storage (obj_open) from JS and Python registry tenants through the objects task - each tenant's own space in a shared bucket, conditional puts, listings with cursors, at most obj= calls a request, tenants without obj= refused (two cores)
         run: OBJECTS_MOTO=/tmp/moto/bin/moto_server guest/objects.sh
+      - name: Functions' own SQL databases (db_open) from JS registry tenants through the db task - each commit in the shard's log in object storage before it is answered, group commit, a batch all or nothing, 32 calls a request, functions without db= refused; a second node takes the shards over and restores each database (two cores, two boots)
+        run: DB_MOTO=/tmp/moto/bin/moto_server guest/db.sh
 
   net:
     needs: changes
