@@ -24,6 +24,9 @@
  *   obj_open()      obj_open (call 91): an object call's link to the
  *                   objects task (the tenant's own object storage), the
  *                   same way (NOTCAPABLE 76: no obj=, or no objects task)
+ *   db_open()       db_open (call 89): a database call's link to the db
+ *                   task (the function's own database), the same way
+ *                   (NOTCAPABLE 76: no db=, or no db task)
  *
  * No other system call: each is the C library's or the core's own.
  */
@@ -143,7 +146,8 @@ static PyObject *lab_shutdown(PyObject *self, PyObject *arg) {
     Py_RETURN_NONE;
 }
 
-/* fetch_open (88) or obj_open (91): a link to a machine service. */
+/* fetch_open (88), db_open (89) or obj_open (91): a link to a machine
+ * service. */
 static PyObject *service_open(unsigned long nr) {
     uint32_t fd = 0;
     unsigned long r;
@@ -166,6 +170,8 @@ static PyObject *service_open(unsigned long nr) {
 static PyObject *lab_fetch_open(PyObject *self, PyObject *unused) { return service_open(88); }
 
 static PyObject *lab_obj_open(PyObject *self, PyObject *unused) { return service_open(91); }
+
+static PyObject *lab_db_open(PyObject *self, PyObject *unused) { return service_open(89); }
 
 static PyObject *lab_call_open(PyObject *self, PyObject *arg) {
     Py_ssize_t len = 0;
@@ -204,6 +210,7 @@ static PyMethodDef methods[] = {
     {"fetch_open", lab_fetch_open, METH_NOARGS, "An outgoing request's link to the egress task, or minus the WASI errno."},
     {"call_open", lab_call_open, METH_O, "A call's link to the egress task, routed to the function named, or minus the WASI errno."},
     {"obj_open", lab_obj_open, METH_NOARGS, "An object call's link to the objects task, or minus the WASI errno."},
+    {"db_open", lab_db_open, METH_NOARGS, "A database call's link to the db task, or minus the WASI errno."},
     {NULL, NULL, 0, NULL},
 };
 

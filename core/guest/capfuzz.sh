@@ -173,7 +173,10 @@ print("ok    canary up; fuzzing")
 served = 0
 coded = {}
 end = time.time() + secs + 120
-while text().count("capfuzz: done") < len(fuzzers):
+# Each fuzzer's last line whole: the serial console can hand over the
+# first part of a line before the rest (a "done" line cut after its count
+# read as no call ever succeeding).
+while len(re.findall(r"capfuzz: done: .*\n", text())) < len(fuzzers):
     t = text()
     if re.search(r"^FAIL  ", t, re.M) or "invariant violated" in t or "fuzz: violation" in t:
         fail("a failure or an invariant violation during the run")

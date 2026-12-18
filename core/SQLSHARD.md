@@ -411,7 +411,8 @@ endpoint is an address, resolved when the command line is written).
    `fetch()`, which is already fuzzed.
 4. [ ] The egress task routing calls to a callee whose shard another node
    holds, through the balancer to `CALLEE.sN.DOMAIN`.
-5. [ ] The batch API for Python, end to end on QEMU.
+5. [x] The batch API for Python (`lab_db`, the same shape as `env.DB`),
+   end to end on QEMU: `guest/db.sh` runs every check for both languages.
 6. [ ] The AWS driver: a target group per shard, health checks on 8091,
    one `*.sN.DOMAIN` rule per shard.
 7. [ ] Remove `sqlrep`'s node-to-node replication (TCP and gRPC
