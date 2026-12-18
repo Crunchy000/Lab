@@ -841,6 +841,32 @@ impl Fuzz {
         }
     }
 
+    /// One file opened, read and closed on proper arguments first,
+    /// whatever the seed: `path_open` and `fd_read` each work at least
+    /// once. (The random calls rarely open a file they may read: CI seed
+    /// 861 opened 15, each a directory or without the right to read, and
+    /// so never read one.)
+    fn read_a_file(&mut self) {
+        let dir = self.keep[0];
+        if dir == u64::MAX {
+            return;
+        }
+        let path = b"tenants";
+        let mut fd: u32 = u32::MAX;
+        let blk: [u64; 9] = [dir, 0, path.as_ptr() as u64, path.len() as u64, 0, nr::RIGHTS_RO_FILE, nr::RIGHTS_RO_FILE, 0, &mut fd as *mut u32 as u64];
+        let r = unsafe { call(nr::PATH_OPEN, &[blk.as_ptr() as u64]) };
+        self.count(nr::PATH_OPEN, r);
+        if r != nr::SUCCESS {
+            return;
+        }
+        let mut b = [0u8; 64];
+        let iov = [b.as_mut_ptr() as u64, b.len() as u64];
+        let mut n: u64 = 0;
+        let r = unsafe { call(nr::FD_READ, &[u64::from(fd), iov.as_ptr() as u64, 1, &mut n as *mut u64 as u64]) };
+        self.count(nr::FD_READ, r);
+        unsafe { call(nr::FD_CLOSE, &[u64::from(fd)]) };
+    }
+
     fn count(&mut self, n: u64, r: u64) {
         self.calls += 1;
         if let Some(t) = self.tried.get_mut(n as usize) {
@@ -982,6 +1008,7 @@ extern "C" fn cap_main(_sp: *const u64) -> ! {
     say!("capfuzz: seed {seed}, {secs} s, arena at {:#x}, keeps descriptors {:?}, peer {:?}, role {role}", f.arena, keep, core::str::from_utf8(f.peer()).unwrap_or("?"));
 
     f.handshake();
+    f.read_a_file();
     let start = clock_ns(nr::CLOCK_MONOTONIC);
     let end = start.saturating_add(secs.saturating_mul(1_000_000_000));
     let mut last = start;

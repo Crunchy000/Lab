@@ -790,8 +790,9 @@ tenant, and presigned URLs a function could hand its own clients.
 
 A function has its own SQL database (SQLite) as a Worker has a D1
 binding: `env.DB.prepare(sql).bind(...).all()`, `run()`, `first()`,
-`raw()` and `env.DB.batch([...])` in JavaScript (Python's comes next,
-`SQLSHARD.md`). No run holds the store's keys, a file, or a transaction
+`raw()` and `env.DB.batch([...])` in JavaScript, and the same names in
+Python's `lab_db` (`db.prepare(sql).bind(...).first()`, `db.batch([...])`,
+`Result.results` and `.meta`). No run holds the store's keys, a file, or a transaction
 across calls: each call is one batch on a link to the db task, which runs
 it on the function's database in memory and answers once its commit is in
 the database's log in object storage. `SQLSHARD.md` has the design: a
@@ -819,7 +820,8 @@ lease per database, the log, failover and routing.
   database within 2 s), `unknown` (504, the store did not confirm the commit). A
   value is null, a number, text, or bytes as `{"blob": BASE64}`. The JS
   binding tries a `retry` twice more, 250 ms apart, then throws a
-  `DbError` whose `kind` and `retryable` say which.
+  `DbError` whose `kind` and `retryable` say which; `lab_db` raises its
+  `DbError` the same way.
 * **The db task** (`guest/linux/db`, `role=db`, one on a node, its own TCP,
   not a template or a clone, nor also the egress or objects task):
 
@@ -870,8 +872,8 @@ lease per database, the log, failover and routing.
   takes about 30 such lines a second), each restore and each snapshot,
   never a statement or a value.
 
-`guest/db.sh` checks it from JS tenants against moto on the host, in two
-boots of a node on one bucket: rows written and read back, every kind of
+`guest/db.sh` checks it from JS and from Python tenants against moto on
+the host, each in two boots of a node on one bucket: rows written and read back, every kind of
 value, a batch that fails keeping none of its statements, twenty writes at
 once from one request answered in fewer groups than writes (its status
 page's count), BEGIN, a

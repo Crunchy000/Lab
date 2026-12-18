@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Functions' own SQL databases (db_open, SQLSHARD.md): JS registry
-# tenants running batches on their own database through the node's db
-# task (linux/db, role=db), which holds each database's lease in
-# S3-compatible object storage (moto, on the host) and writes every
-# commit to the database's log there before it answers. Two boots of one
-# node on the same bucket: the second is a new node (its own name), which
-# takes each database once the first's lease on it runs out (or was given
-# up) and restores it from the store.
+# Functions' own SQL databases (db_open, SQLSHARD.md): JS and Python
+# registry tenants (env.DB, test/db.js; lab_db, test/db.py) running
+# batches on their own database through the node's db task (linux/db,
+# role=db), which holds each database's lease in S3-compatible object
+# storage (moto, on the host) and writes every commit to the database's
+# log there before it answers. Two boots of one node on the same bucket:
+# the second is a new node (its own name), which takes each database once
+# the first's lease on it runs out (or was given up) and restores it from
+# the store. Each language on its own prefix (sql-js/, sql-py/);
+# DB_LANGS="js" for one.
 #
 #   alpha  tenant=20 db=0     alpha2 tenant=20 db=0 (a database of its own)
 #   beta   tenant=21 db=1     gamma  tenant=22 (no db=: none)
-#   the db task: tenant 7, s3://lab/sql, lease_ms=3000, idle_s=8,
+#   the db task: tenant 7, s3://lab/sql-LANG, lease_ms=3000, idle_s=8,
 #   snap_every=5, its keys in /secrets/7/db.env, health on port 8091
 #
 # Checks, in the first boot: a table made, rows written and read (first(),
@@ -18,13 +20,13 @@
 # a real, text, bytes, null, a boolean as 1); a batch is one transaction
 # (one that fails keeps none of its statements); twenty writes at once
 # from one request all answered, in fewer groups than writes (group
-# commit); BEGIN, a writable PRAGMA and ATTACH refused; alpha2, another
+# commit; Python's in one batch); BEGIN, a writable PRAGMA and ATTACH refused; alpha2, another
 # function of the same tenant, has a database of its own; beta's database
 # too; the 33rd call in a request refused, 32 again in the next; gamma
 # refused; each database's health check 200 on this node, 503 for one it
 # does not hold; the store holds each database's lease, log and a
-# snapshot, under sql/ only, nothing for gamma; beta, idle for 8 s, has
-# its lease given up (the store's lease lasts 0 ms) and is taken again
+# snapshot, under sql-LANG/ only, nothing for gamma; beta, idle for 8 s,
+# has its lease given up (the store's lease lasts 0 ms) and is taken again
 # and restored on its next request. In the second: the same rows, read
 # through a new node that took each database over (a new epoch) and
 # restored it from its snapshot and the records after it; a write there,
@@ -35,6 +37,10 @@ moto="${DB_MOTO:-${OBJECTS_MOTO:-$(command -v moto_server || echo /tmp/moto/bin/
 [ -x "$moto" ] || { echo "FAIL  no moto_server (pip install 'moto[server]', or set DB_MOTO)"; exit 1; }
 cargo build --release --features isolation -q
 linux/jsrt/build.sh linux/jsrt/test/app.js
+py=linux/python/out-cap
+if [[ " ${DB_LANGS:-js py} " == *" py "* ]]; then
+  [[ -x $py/python && -f $py/rootfs/usr/lib/python314.zip ]] || linux/python/cap/build.sh >/dev/null
+fi
 (cd linux/relay && cargo build --release -q)
 linux/db/build.sh >/dev/null
 js=linux/jsrt/target/aarch64-unknown-none/release/jsrt
@@ -69,37 +75,58 @@ fail() {
   exit 1
 }
 
-root="$tmp/root"
-mkdir -p "$root/etc" "$root/srv/app" "$root/secrets/7"
-cp -r linux/rootfs/. "$root/"
-cp linux/jsrt/test/db.js "$root/srv/app/app.js"
-{
-  echo "# NAME tenant=T [db=SHARD] ... ARGS..."
-  echo "alpha tenant=20 db=0 dir=/srv/app::/app:ro jsrt"
-  echo "alpha2 tenant=20 db=0 dir=/srv/app::/app:ro jsrt"
-  echo "beta tenant=21 db=1 dir=/srv/app::/app:ro jsrt"
-  echo "gamma tenant=22 dir=/srv/app::/app:ro jsrt"
-} > "$root/etc/tenants"
-printf 'AWS_ACCESS_KEY_ID=dbkey\nAWS_SECRET_ACCESS_KEY=dbsecret0123456789\n' > "$root/secrets/7/db.env"
-tar --format=ustar --owner=0 --group=0 -C "$root" -cf "$tmp/root.tar" .
+# LANG's root file system: its runtime's files, the test app, the
+# registry and the db task's keys.
+stage() {
+  local lang=$1 root="$tmp/root-$1" ttail
+  rm -rf "$root"
+  mkdir -p "$root/etc" "$root/srv/app" "$root/secrets/7"
+  cp -r linux/rootfs/. "$root/"
+  if [[ $lang == js ]]; then
+    cp linux/jsrt/test/db.js "$root/srv/app/app.js"
+    ttail="jsrt"
+  else
+    cp -r "$py/rootfs/." "$root/"
+    cp linux/python/cap/lib/*.py "$root/usr/lib/lab/"
+    cp linux/python/cap/test/db.py "$root/srv/app/app.py"
+    printf 'PYTHONHOME=/usr\nPYTHONDONTWRITEBYTECODE=1\n' > "$root/etc/python.env"
+    ttail="python /app/app.py"
+  fi
+  {
+    echo "# NAME tenant=T [db=SHARD] ... ARGS..."
+    echo "alpha tenant=20 db=0 dir=/srv/app::/app:ro $ttail"
+    echo "alpha2 tenant=20 db=0 dir=/srv/app::/app:ro $ttail"
+    echo "beta tenant=21 db=1 dir=/srv/app::/app:ro $ttail"
+    echo "gamma tenant=22 dir=/srv/app::/app:ro $ttail"
+  } > "$root/etc/tenants"
+  printf 'AWS_ACCESS_KEY_ID=dbkey\nAWS_SECRET_ACCESS_KEY=dbsecret0123456789\n' > "$root/secrets/7/db.env"
+  tar --format=ustar --owner=0 --group=0 -C "$root" -cf "$tmp/$lang.tar" .
+}
 
-# One boot: the gateway, the JS runtime from the registry (a builder, two
+# One boot: the gateway, LANG's runtime from the registry (a builder, two
 # runners) and the db task; then the checks of phase PHASE.
 boot() {
-  local phase=$1
-  log="$tmp/boot$phase.log"
+  local lang=$1 phase=$2 rt rtcmd
+  log="$tmp/$lang-boot$phase.log"
+  if [[ $lang == js ]]; then
+    rt=$js
+    rtcmd="abi=cap tenant=6 slot=0+8 template=rt shared=1 pool=64 tenants=/etc/tenants jsrt"
+  else
+    rt=$py/python
+    rtcmd="abi=cap slot=0+8 env=/etc/python.env dir=/usr::/usr:ro mem=128 tenant=6 template=rt shared=1 pool=64 tenants=/etc/tenants python /usr/lib/lab/serve.py"
+  fi
   port="$(./port.sh)"
   hport="$(./port.sh)"
   printf '%s\0' "abi=cap relay 8080 * lambda=8080 tenant=9 slot=8+4 core=0 link=@rt restarts=0" > "$tmp/cmd0"
   printf '%s\0' "abi=cap relay 8080 * lambda=8080 tenant=9 slot=8+4 core=1 link=@rt restarts=0" > "$tmp/cmd1"
-  printf '%s\0' "abi=cap tenant=6 slot=0+8 template=rt shared=1 pool=64 tenants=/etc/tenants jsrt" > "$tmp/cmd2"
+  printf '%s\0' "$rtcmd" > "$tmp/cmd2"
   printf '%s\0' "abi=cap tenant=6 slot=0+8 builder=rt core=0" > "$tmp/cmd3"
   printf '%s\0' "abi=cap tenant=6 slot=0+8 runner=rt core=0" > "$tmp/cmd4"
   printf '%s\0' "abi=cap tenant=6 slot=0+8 runner=rt core=1" > "$tmp/cmd5"
   # The db task: its own TCP (its health port, and the store's one
   # address, out=, which the core checks), the store's keys in its own
   # tenant's secrets.
-  printf '%s\0' "net=8091 abi=cap db s3://lab/sql?endpoint=10.0.2.2:$s3port node=node$phase lease_ms=3000 idle_s=8 snap_every=5 max_mib=8 role=db tenant=7 slot=12+4 core=1 tcp=own listen=db out=10.0.2.2:$s3port env=/secrets/7/db.env" > "$tmp/cmd6"
+  printf '%s\0' "net=8091 abi=cap db s3://lab/sql-$lang?endpoint=10.0.2.2:$s3port node=node$phase lease_ms=3000 idle_s=8 snap_every=5 max_mib=8 role=db tenant=7 slot=12+4 core=1 tcp=own listen=db out=10.0.2.2:$s3port env=/secrets/7/db.env" > "$tmp/cmd6"
   local loaders=()
   for k in 0 1 2 3 4 5 6; do
     loaders+=(-device "loader,file=$tmp/cmd$k,addr=$(printf '0x%x' $((0x46ff0000 + k * 0x1000))),force-raw=on")
@@ -108,14 +135,14 @@ boot() {
     -nodefaults -no-reboot -serial "file:$log" -semihosting-config enable=on,target=native \
     -kernel "${CORE_KERNEL:-target/aarch64-unknown-none/release/core}" \
     -object rng-random,id=rng0,filename=/dev/urandom -device virtio-rng-pci,rng=rng0 \
-    -device "loader,file=$js,addr=0x47000000,force-raw=on" \
+    -device "loader,file=$rt,addr=0x47000000,force-raw=on" \
     -device "loader,file=$relay,addr=0x47800000,force-raw=on" \
     -device "loader,file=$dbt,addr=0x47c00000,force-raw=on" \
-    -device "loader,file=$tmp/root.tar,addr=0x46000000,force-raw=on" \
+    -device "loader,file=$tmp/$lang.tar,addr=0x46000000,force-raw=on" \
     "${loaders[@]}" \
     -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:8080,hostfwd=tcp:127.0.0.1:$hport-:8091" -device virtio-net-pci,romfile=,netdev=n0 &
   qpid=$!
-  python3 - "$phase" "$port" "$hport" "$log" "$s3port" < "$tmp/check.py" || fail "the database checks of boot $phase failed"
+  python3 - "$phase" "$port" "$hport" "$log" "$s3port" "$lang" < "$tmp/check.py" || fail "the $lang database checks of boot $phase failed"
   kill $qpid 2>/dev/null || true
   wait $qpid 2>/dev/null || true
   qpid=
@@ -127,7 +154,8 @@ boot() {
 
 cat > "$tmp/check.py" <<'PY'
 import http.client, json, re, sys, time, urllib.parse
-phase, port, hport, log, s3port = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+phase, port, hport, log, s3port, lang = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], int(sys.argv[5]), sys.argv[6]
+P = f"sql-{lang}/"
 
 def call(fn, route, timeout=120, shard=None, **q):
     # The shard is in the host name (SQLSHARD.md, "Routing"); the gateway
@@ -162,7 +190,7 @@ def need(cond, what, extra=""):
     if not cond:
         print(str(extra)[-3000:])
         raise SystemExit(f"FAIL  {what}")
-    print(f"ok    db (boot {phase}): {what}")
+    print(f"ok    db ({lang}, boot {phase}): {what}")
 
 def stored():
     c = http.client.HTTPConnection("127.0.0.1", s3port, timeout=30)
@@ -170,7 +198,7 @@ def stored():
     r = c.getresponse()
     b = r.read()
     assert r.status == 200, (r.status, b)
-    return sorted(re.findall(r"<Key>([^<]+)</Key>", b.decode()))
+    return sorted(k for k in re.findall(r"<Key>([^<]+)</Key>", b.decode()) if k.startswith(P))
 
 t0 = time.time()
 while True:
@@ -208,9 +236,12 @@ if phase == 1:
         return (int(m[1]), int(m[2])) if m else (None, None)
     g0, b0 = tally()
     r = call("alpha", "/together", shard=0, n=20)
-    need(r["ok"] and r["answered"] == 20 and r["changes"] == 20, "twenty writes at once from one request: each answered", r)
+    need(r["ok"] and r["answered"] == 20 and r["changes"] == 20, "twenty writes at once from one request: each answered" + (" (in one batch)" if lang == "py" else ""), r)
     g1, b1 = tally()
-    need(None not in (g0, g1) and b1 - b0 == 20 and g1 - g0 < 20, f"in {None if None in (g0, g1) else g1 - g0} groups, not 20 (group commit)", (g0, b0, g1, b1))
+    if lang == "js":
+        need(None not in (g0, g1) and b1 - b0 == 20 and g1 - g0 < 20, f"in {None if None in (g0, g1) else g1 - g0} groups, not 20 (group commit)", (g0, b0, g1, b1))
+    else:
+        need(None not in (g0, g1) and b1 - b0 == 1 and g1 - g0 == 1, "in one group", (g0, b0, g1, b1))
     r = call("alpha", "/refused", shard=0)
     need(r["begin"] == "sql" and r["pragma"] == "sql" and r["attach"] == "sql", "BEGIN, a writable PRAGMA and ATTACH refused", r)
     r = call("alpha2", "/count", shard=0)
@@ -235,10 +266,9 @@ if phase == 1:
     st, b = health("/status")
     need(st == 200 and "alpha" in b, "the status page names the databases in memory", b)
     keys = stored()
-    need(all(k.startswith("sql/") for k in keys), "everything in the store under sql/", keys)
-    need(all(f"sql/db/{d}/lease" in keys for d in ("alpha", "alpha2", "beta")) and not any(k.startswith("sql/shard/") for k in keys), "each database's lease, beside its log", keys)
-    need(any(k.startswith("sql/db/alpha/log/") for k in keys) and any(k.startswith("sql/db/alpha2/log/") for k in keys) and any(k.startswith("sql/db/beta/log/") for k in keys), "each database's log", keys)
-    need(any(k.startswith("sql/db/alpha/snap/") for k in keys), "alpha's snapshot (snap_every=5)", keys)
+    need(all(P + f"db/{d}/lease" in keys for d in ("alpha", "alpha2", "beta")) and not any(k.startswith(P + "shard/") for k in keys), "each database's lease, beside its log", keys)
+    need(any(k.startswith(P + "db/alpha/log/") for k in keys) and any(k.startswith(P + "db/alpha2/log/") for k in keys) and any(k.startswith(P + "db/beta/log/") for k in keys), "each database's log", keys)
+    need(any(k.startswith(P + "db/alpha/snap/") for k in keys), "alpha's snapshot (snap_every=5)", keys)
     need(not any("gamma" in k for k in keys), "nothing for gamma")
     out = serial()
     need(re.search(r"db: alpha: a snapshot at record \d+", out), "the db task logs its snapshots", out[-2000:])
@@ -250,7 +280,7 @@ if phase == 1:
     st, b = health("/db/beta/health")
     need(st == 503, "and no longer served", b)
     c = http.client.HTTPConnection("127.0.0.1", s3port, timeout=30)
-    c.request("GET", "/lab/sql/db/beta/lease", headers={"Authorization": "AWS4-HMAC-SHA256 Credential=dbkey/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=0"})
+    c.request("GET", f"/lab/{P}db/beta/lease", headers={"Authorization": "AWS4-HMAC-SHA256 Credential=dbkey/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=0"})
     body = c.getresponse().read().decode()
     need(" lease_ms=0" in body, "the store's lease on it lasts 0 ms", body)
     t1 = time.time()
@@ -275,6 +305,9 @@ else:
     need(st == 200, "the status page", b)
 PY
 
-boot 1
-boot 2
-echo "ok    db: JS functions' own SQL databases through the db task, each commit stored before it is answered, leases and logs in object storage, restored by a new node"
+for lang in ${DB_LANGS:-js py}; do
+  stage "$lang"
+  boot "$lang" 1
+  boot "$lang" 2
+done
+echo "ok    db: JS and Python functions' own SQL databases through the db task, each commit stored before it is answered, leases and logs in object storage, restored by a new node"
