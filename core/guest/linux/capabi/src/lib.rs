@@ -288,6 +288,14 @@ pub fn call_open(name: &[u8]) -> Result<u32, Errno> {
     Ok(fd)
 }
 
+/// An object call: the connecting end of a link to the objects task
+/// (`obj_open`), its tag already written by the core.
+pub fn obj_open() -> Result<u32, Errno> {
+    let mut fd: u32 = 0;
+    ok(unsafe { call(nr::OBJ_OPEN, &[&mut fd as *mut u32 as u64]) })?;
+    Ok(fd)
+}
+
 /// The descriptor of this task's own TCP frames (`tcp=own`).
 pub fn net_open() -> Result<u32, Errno> {
     let mut fd: u32 = 0;

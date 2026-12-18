@@ -2,8 +2,8 @@
 //! checked here from a record of what each task was given, not from the
 //! table's own specs. Tasks: 0 the gateway, 1 a plain handler, 2 a
 //! template with runs 3 and 4, 5 another tenant's template with run 6, 7 a
-//! registry runner, 8 a stranger, 9 the egress task. Any sequence of
-//! connects (and tagged connects to the egress task), placements
+//! registry runner, 8 a stranger, 9 the egress task, 10 the objects task.
+//! Any sequence of connects (and tagged connects to the services), placements
 //! (`warm`, `bind`, `queue`, `refuse`, `oldest_queued`), accepts, reads,
 //! writes, polls, shutdowns, retirements and task ends, by any task, on any
 //! link number, end or listener:
@@ -21,20 +21,24 @@
 //!   the table names a registry relay) that reuses a retired one's slot
 //!   never gets a request made for the one before it, and `find` answers
 //!   only a task the listener grants, with a listener of that name;
-//! * the egress task's listener is reached only by `connect_tagged` (by
-//!   any task: the core counts those before it calls), never by name or by
-//!   `connect`; the first bytes its acceptor reads are the tag, and
-//!   `fetches_of` counts the connecting ends each task holds to it.
+//! * a service's listener (the egress task's, the objects task's) is
+//!   reached only by `connect_tagged` for that service (by any task: the
+//!   core counts those before it calls), never by name, by `connect`, or
+//!   for another service; the first bytes its acceptor reads are the tag,
+//!   and `tagged_of` counts the connecting ends each task holds to it.
 #![no_main]
 
-use core_fuzz::linktab::{Listener, Read, Table, ACCEPTOR, CONNECTOR, MAX_TAG, NOBODY};
+use core_fuzz::linktab::{Listener, Read, Table, ACCEPTOR, CONNECTOR, MAX_TAG, NOBODY, SVC_EGRESS, SVC_NONE, SVC_OBJECTS};
 use core_fuzz::Input;
 use libfuzzer_sys::fuzz_target;
 use std::collections::HashMap;
 
-const TASKS: u8 = 10;
-/// The egress task's listener.
+const TASKS: u8 = 11;
+/// The egress task's listener (task 9's) and the objects task's (10's).
 const EGRESS: usize = 7;
+const OBJECTS: usize = 8;
+/// Each service: its kind, its listener, its task.
+const SERVICES: [(u8, usize, u8); 2] = [(SVC_EGRESS, EGRESS, 9), (SVC_OBJECTS, OBJECTS, 10)];
 
 /// What the record says of a link: who holds each end (if anyone), the
 /// listener it was made for, and the bytes written each way not yet read.
@@ -60,7 +64,7 @@ fuzz_target!(|data: &[u8]| {
     let mut t = Table::new(vec![0]);
     // 0: plain (task 1); 1: template 2's; 2, 3: runs 3 and 4's copies of it;
     // 4: template 5's; 5: run 6's copy; 6: runner 7's; 7: the egress
-    // task's (9).
+    // task's (9); 8: the objects task's (10).
     t.add(Listener::new(b"plain".to_vec(), 1, vec![0]));
     t.add(Listener::new(b"api".to_vec(), 2, vec![0]));
     t.add(Listener::copy(b"api".to_vec(), 3, vec![0], 1));
@@ -68,17 +72,18 @@ fuzz_target!(|data: &[u8]| {
     t.add(Listener::new(b"other".to_vec(), 5, vec![0]));
     t.add(Listener::copy(b"other".to_vec(), 6, vec![0], 4));
     t.add(Listener::runner(7, vec![0]));
-    t.add(Listener::egress(b"egress".to_vec(), 9));
-    let mut owner = vec![1u8, 2, 3, 4, 5, 6, 7, 9];
-    let mut template = vec![false, true, false, false, true, false, false, false];
+    t.add(Listener::service(b"egress".to_vec(), 9, SVC_EGRESS));
+    t.add(Listener::service(b"objects".to_vec(), 10, SVC_OBJECTS));
+    let mut owner = vec![1u8, 2, 3, 4, 5, 6, 7, 9, 10];
+    let mut template = vec![false, true, false, false, true, false, false, false, false];
     // Names `find` may answer with (the copies and the runner are not found
     // by name), and the step each listener was last made at.
-    let mut names: Vec<Option<&[u8]>> = vec![Some(b"plain"), Some(b"api"), None, None, Some(b"other"), None, None, None];
-    let mut born = vec![0usize; 8];
-    // Slot EGRESS is still the egress task's listener (the registry has
-    // not made one of its own there).
-    let mut egress_live = true;
-    const POOL: [&[u8]; 7] = [b"plain", b"api", b"other", b"reg-a", b"reg-b", b"", b"egress"];
+    let mut names: Vec<Option<&[u8]>> = vec![Some(b"plain"), Some(b"api"), None, None, Some(b"other"), None, None, None, None];
+    let mut born = vec![0usize; 9];
+    // Each service's slot is still its listener (the registry has not made
+    // one of its own there).
+    let mut live = [true, true];
+    const POOL: [&[u8]; 8] = [b"plain", b"api", b"other", b"reg-a", b"reg-b", b"", b"egress", b"objects"];
     let tpl = tpl_of();
     let home = vec![0u8; 16];
     let mut rec: HashMap<usize, L> = HashMap::new();
@@ -95,11 +100,12 @@ fuzz_target!(|data: &[u8]| {
         let side = if i.bool() { CONNECTOR } else { ACCEPTOR };
         match i.u8() % 15 {
             0 | 1 => {
-                let j = i.below(8);
+                let j = i.below(9);
                 let tm = j < owner.len() && template[j];
                 if let Some(id) = t.connect(caller, j, tm) {
                     assert!(j < owner.len() && caller == 0, "task {caller} connected to listener {j}, which does not grant it");
-                    assert!(j != EGRESS || !egress_live, "connect reached the egress task's listener");
+                    assert!(j != EGRESS || !live[0], "connect reached the egress task's listener");
+                    assert!(j != OBJECTS || !live[1], "connect reached the objects task's listener");
                     // A number names a new link only once neither end of the
                     // old one is held.
                     if let Some(old) = rec.get(&id) {
@@ -126,7 +132,7 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             6 | 7 => {
-                let j = i.below(8);
+                let j = i.below(9);
                 if let Some(id) = t.accept(caller, j) {
                     let l = rec.get_mut(&id).expect("accepted a link never made");
                     assert!(l.holder[ACCEPTOR].is_none(), "link {id} accepted twice");
@@ -190,8 +196,10 @@ fuzz_target!(|data: &[u8]| {
                 if let Some(j) = t.registry_listener(caller, name, k) {
                     assert!(caller == 0 && !name.is_empty(), "task {caller} made a registry listener {name:?}");
                     assert!(j <= n && t.owner_of(j) == Some(k));
-                    if j == EGRESS {
-                        egress_live = false;
+                    for (n, &(_, slot, _)) in SERVICES.iter().enumerate() {
+                        if j == slot {
+                            live[n] = false;
+                        }
                     }
                     if j < n {
                         assert!(before[j] == Some(NOBODY), "registry listener took slot {j}, held by task {:?}", before[j]);
@@ -226,25 +234,35 @@ fuzz_target!(|data: &[u8]| {
                 let _ = (t.queued_at(), t.has_queued(j), t.left_of(j), t.is_registry_relay(caller));
             }
             14 => {
-                // An outgoing request: a tagged link to the egress task.
-                let j = if i.below(4) == 0 { i.below(10) } else { EGRESS };
+                // A tagged link to a service (an outgoing request, an object
+                // call), or asked for no service or one with no listener.
+                let svc = i.below(4) as u8;
+                let j = match i.below(4) {
+                    0 => i.below(10),
+                    1 => EGRESS,
+                    _ => OBJECTS,
+                };
                 let tag = i.some(MAX_TAG + 8).to_vec();
-                let before = t.fetches_of(caller);
-                if let Some(id) = t.connect_tagged(caller, j, &tag) {
-                    assert!(j == EGRESS && t.owner_of(j) == Some(9), "a tagged link to listener {j}, not the egress task's");
+                let before = t.tagged_of(caller, svc);
+                if let Some(id) = t.connect_tagged(caller, j, svc, &tag) {
+                    assert!(svc != SVC_NONE, "a tagged link for no service, to listener {j}");
+                    let ok = SERVICES.iter().any(|&(k, slot, task)| k == svc && j == slot && t.owner_of(j) == Some(task));
+                    assert!(ok, "a tagged link for service {svc} to listener {j}, not that service's");
                     assert!(tag.len() <= MAX_TAG, "a tag of {} bytes", tag.len());
                     if let Some(old) = rec.get(&id) {
                         assert!(old.holder == [None, None], "link {id} given out again while held: {:?}", old.holder);
                     }
                     rec.insert(id, L { holder: [Some(caller), None], lis: j, made: step, bytes: [tag, Vec::new()] });
-                    assert_eq!(t.fetches_of(caller), before + 1);
+                    assert_eq!(t.tagged_of(caller, svc), before + 1);
                 }
-                // While the slot is the egress task's (not retired, nor made
+                // While a service's slot is its own (not retired, nor made
                 // again by the registry), every connecting end held to it.
-                if egress_live && t.owner_of(EGRESS) == Some(9) {
-                    for k in 0..TASKS {
-                        let held = rec.values().filter(|l| l.lis == EGRESS && l.holder[CONNECTOR] == Some(k)).count();
-                        assert_eq!(t.fetches_of(k), held, "task {k}'s open outgoing requests");
+                for (n, &(k, slot, task)) in SERVICES.iter().enumerate() {
+                    if live[n] && t.owner_of(slot) == Some(task) {
+                        for c in 0..TASKS {
+                            let held = rec.values().filter(|l| l.lis == slot && l.holder[CONNECTOR] == Some(c)).count();
+                            assert_eq!(t.tagged_of(c, k), held, "task {c}'s open links to service {k}");
+                        }
                     }
                 }
             }

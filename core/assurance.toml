@@ -171,6 +171,15 @@ files = ["src/fetch.rs", "src/linktab.rs", "guest/netstack.rs", "fuzz/fuzz_targe
 relies = ["links", "netown", "capglue"]
 
 [[component]]
+id = "objcalls"
+layer = "core"
+name = "Object calls: each run at most its tenant's obj= a request, six open; each a link only to the objects task, tagged with the run's tenant"
+status = "proven"
+evidence = "src/fetch.rs (Fetches) and linktab::connect_tagged (a listener of the service asked for only), Verus; 2 mutants; fuzz target linktab; guest/objects.sh"
+files = ["src/linktab.rs", "guest/cap.rs", "guest/objects.sh"]
+relies = ["fetch", "links", "capglue"]
+
+[[component]]
 id = "usercopy"
 layer = "core"
 name = "User pointer checks, ELF loading"
@@ -484,6 +493,15 @@ status = "contained"
 evidence = "guest/linux/egress, a capability task (abi=cap: capgate, its own TCP; the core opens its connections only to public addresses, fetch); it learns a request's tenant from the core's tag; parsers fuzzed (fetchproto); guest/fetch.sh"
 files = ["guest/linux/egress/src/main.rs", "guest/linux/fetchproto/src/lib.rs", "fuzz/fuzz_targets/fetchproto.rs"]
 relies = ["fetch", "capgate", "capglue"]
+
+[[component]]
+id = "objects"
+layer = "el0"
+name = "Objects task: tenants' object calls, each beneath its own tenant's prefix of S3-compatible object storage (the operator's)"
+status = "contained"
+evidence = "guest/linux/objects, a capability task (abi=cap: capgate, its own TCP out only to its out= address, netown); it learns a call's tenant from the core's tag (objcalls); keys and listings checked by objproto (fuzzed); SigV4 over the verified sha256.rs; guest/objects.sh"
+files = ["guest/linux/objects/src/main.rs", "guest/linux/objproto/src/lib.rs", "fuzz/fuzz_targets/objproto.rs"]
+relies = ["objcalls", "capgate", "capglue"]
 
 [[component]]
 id = "deploy"

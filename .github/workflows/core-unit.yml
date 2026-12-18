@@ -45,19 +45,32 @@ jobs:
   dbshard:
     # The functions' database (SQLSHARD.md): the shard lease and each
     # database's log in object storage, case by case and in a simulation
-    # (one owner at a time, no answered commit lost), and every planted
-    # bug caught (about a minute in all).
+    # (one owner at a time, no answered commit lost), every planted bug
+    # caught; then the db task's database side on the host (SQLite on its
+    # in-memory VFS, the groups replayed byte for byte, group commit and
+    # takeover against a store with S3's conditional puts), and the task
+    # built for the core.
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
-        working-directory: core/guest/linux/dbshard
+        working-directory: core/guest/linux
     steps:
       - uses: actions/checkout@v4
       - name: The lease and the log, against a store with S3's conditional puts
-        run: cargo test --release --target x86_64-unknown-linux-gnu
+        run: cd dbshard && cargo test --release --target x86_64-unknown-linux-gnu
       - name: Planted bugs (a takeover too early, no seal, a taken number counted as stored, ...)
-        run: python3 planted.py x86_64-unknown-linux-gnu
+        run: cd dbshard && python3 planted.py x86_64-unknown-linux-gnu
+      - name: LLVM (clang, lld, llvm-ar) for SQLite and wasi-libc's headers
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends clang lld llvm
+      - uses: actions/cache@v4
+        with:
+          path: core/guest/linux/wasilibc/cache/*.tar.xz
+          key: wasilibc-src-${{ hashFiles('core/guest/linux/wasilibc/build.sh') }}
+      - name: The db task's database side - SQLite on the in-memory VFS, batches, groups replayed byte for byte, group commit and takeover
+        run: db/build.sh test
+      - name: The db task, built for the core (no libc; SQLite against wasi-libc's headers only)
+        run: db/build.sh
 
   coverage:
     # Lines of core/src, and of the guest glue built there, that the host
