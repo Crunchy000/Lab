@@ -14,6 +14,13 @@ def fields(o):
             "type": o.content_type, "uploaded": o.last_modified}
 
 
+def pattern(n):
+    """n bytes, i & 255 at byte i: made in C, not a byte at a time (a
+    generator of 3 MiB takes seconds of CPU under QEMU, past the core's
+    3 s watchdog for a run that makes no call)."""
+    return (bytes(range(256)) * (n // 256 + 1))[:n]
+
+
 def route(request):
     q = request.query
     k = q.get("k")
@@ -24,7 +31,7 @@ def route(request):
         return dict(fields(o), stored=True) if o else {"ok": True, "stored": False}
     if p == "/putbig":
         n = int(q["n"])
-        return dict(fields(objects.put(k, bytes(i & 255 for i in range(n)))), stored=True)
+        return dict(fields(objects.put(k, pattern(n))), stored=True)
     if p == "/get":
         o = objects.get(k)
         if o is None:
@@ -32,7 +39,7 @@ def route(request):
         out = fields(o)
         if q.get("sum"):
             b = o.body
-            out.update(len=len(b), sum=sum(b), pattern=b == bytes(i & 255 for i in range(len(b))))
+            out.update(len=len(b), sum=sum(b), pattern=b == pattern(len(b)))
         else:
             out["body"] = o.text()
         return out
