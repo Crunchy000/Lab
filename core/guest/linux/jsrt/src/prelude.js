@@ -5,8 +5,9 @@
 //   TextEncoder/TextDecoder, atob/btoa,
 //   Headers, Request, Response, fetch (outgoing requests through the
 //   machine's egress task: fetch_open, CAPABI.md "Outgoing requests"),
-//   and OBJECTS (the tenant's own object storage through the objects
-//   task: obj_open, CAPABI.md "Object storage").
+//   OBJECTS (the tenant's own object storage through the objects
+//   task: obj_open, CAPABI.md "Object storage"), and DB (the function's
+//   own SQL database through the db task: db_open, SQLSHARD.md).
 //
 // Bodies are bytes (no ReadableStream yet). Buffer, URL,
 // URLSearchParams and crypto (with crypto.subtle) are LLRT's, native
@@ -503,8 +504,9 @@
   // request (and each redirect followed) against the tenant's fetch=, and
   // lets six be open at once: a seventh waits for one to end.
   const inflight = new Map();
-  // Calls waiting for one of their kind to end (BUSY): [fetches, object calls].
-  const waiting = [[], []];
+  // Calls waiting for one of their kind to end (BUSY): [fetches, object
+  // calls, database calls].
+  const waiting = [[], [], []];
   function wire(method, url, headers, bytes) {
     let head = `${method} ${url} HTTP/1.1\r\n`;
     for (const [k, v] of headers) {
@@ -536,7 +538,8 @@
   // start(): the link's id, or minus the WASI errno (N.fetchStart,
   // N.callStart); refused: the message for DQUOT (19) and NOTCAPABLE (76).
   // kind: 0 for the egress task's links (requests and calls), 1 for object
-  // calls (to the objects task), each kind with its own six at once.
+  // calls (to the objects task), 2 for database calls (to the db task),
+  // each kind with its own six at once.
   function send(start, refused, what, kind = 0) {
     return new Promise((resolve, reject) => {
       let tries = 0;
@@ -648,7 +651,7 @@
       wire.set(h);
       wire.set(bytes, h.length);
     }
-    return send(() => N.fetchStart(wire, true), OBJ_REFUSED, "objects", 1);
+    return send(() => N.fetchStart(wire, 1), OBJ_REFUSED, "objects", 1);
   }
   const field = (r, k) => { const p = r.headers.find((x) => x[0].toLowerCase() === k); return p ? p[1] : undefined; };
   function objFailed(what, r) {
@@ -742,6 +745,115 @@
     },
   });
 
+  // ---- DB: the function's own SQL database (SQLSHARD.md), in the shape
+  // of a D1 binding: prepare(sql).bind(...).all() / run() / first() /
+  // raw(), and batch([...]) for several statements in one transaction.
+  // Each is one database call (db_open) to the db task, which runs it on
+  // this function's database and answers once it is stored. No
+  // transaction is held open between calls; a batch is all or nothing.
+  // On env as env.DB (and globalThis.DB).
+  const DB_REFUSED = {
+    19: "db: too many database calls: this request has made all it may (32)",
+    76: "db: this function has no database (no db= on its tenant's line, or no db task)",
+  };
+  function dbParam(v) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === "boolean") return v ? 1 : 0;
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) throw new TypeError("db: a parameter is a finite number");
+      return v;
+    }
+    if (typeof v === "bigint") {
+      if (v > 9223372036854775807n || v < -9223372036854775808n) throw new RangeError("db: a bigint parameter is beyond 64 bits");
+      if (v > 9007199254740991n || v < -9007199254740991n) throw new RangeError("db: a bigint parameter beyond 2^53 is not yet carried exactly");
+      return Number(v);
+    }
+    if (typeof v === "string") return v;
+    if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
+      const b = v instanceof ArrayBuffer ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+      let s = "";
+      for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+      return { blob: btoa(s) };
+    }
+    throw new TypeError(`db: a parameter is null, a number, a string, a boolean or bytes, not ${typeof v}`);
+  }
+  function dbValue(v) {
+    if (v !== null && typeof v === "object" && typeof v.blob === "string") {
+      const s = atob(v.blob);
+      const b = new Uint8Array(s.length);
+      for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+      return b;
+    }
+    return v;
+  }
+  class DbError extends Error {
+    constructor(message, kind) { super(message); this.name = "DbError"; this.kind = kind; this.retryable = kind === "retry"; }
+  }
+  async function dbCall(stmts) {
+    const body = N.utf8Encode(JSON.stringify({ batch: stmts.map((s) => ({ sql: s.sql, params: s.params })) }));
+    const h = N.utf8Encode(`POST / HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\n\r\n`);
+    const wire = new Uint8Array(h.length + body.length);
+    wire.set(h);
+    wire.set(body, h.length);
+    // "retry": certainly not applied (this node does not hold the
+    // database's shard just now); tried again a few times, then thrown.
+    for (let tries = 0; ; tries++) {
+      const t0 = Date.now();
+      const r = await send(() => N.fetchStart(wire, 2), DB_REFUSED, "db", 2);
+      let j;
+      try { j = JSON.parse(new TextDecoder().decode(r.body)); } catch (_) { throw new DbError(`db: an answer that is not JSON (${r.status})`, "unknown"); }
+      if (j.results) {
+        const ms = Date.now() - t0;
+        return j.results.map((x) => ({ x, ms }));
+      }
+      if (j.kind === "retry" && tries < 2) { await new Promise((ok) => setTimeout(ok, 250)); continue; }
+      throw new DbError(`db: ${j.error}`, j.kind);
+    }
+  }
+  function dbResult(o) {
+    const { x, ms } = o;
+    const results = x.rows.map((row) => {
+      const obj = {};
+      x.columns.forEach((c, i) => { obj[c] = dbValue(row[i]); });
+      return obj;
+    });
+    const meta = { changes: x.changes, last_row_id: x.last_row_id, changed_db: x.changes > 0, duration: ms, rows_read: x.rows.length, rows_written: x.changes };
+    return { success: true, results, meta };
+  }
+  class PreparedStatement {
+    constructor(sql, params) {
+      if (typeof sql !== "string" || sql.length === 0) throw new TypeError("db: prepare takes the statement's SQL, a non-empty string");
+      this.sql = sql;
+      this.params = params;
+    }
+    bind(...values) { return new PreparedStatement(this.sql, values.map(dbParam)); }
+    async all() { return dbResult((await dbCall([this]))[0]); }
+    async run() { return this.all(); }
+    async first(column) {
+      const r = (await dbCall([this]))[0].x;
+      if (r.rows.length === 0) return null;
+      if (column !== undefined) {
+        const i = r.columns.indexOf(column);
+        if (i < 0) throw new DbError(`db: no column ${column}`, "sql");
+        return dbValue(r.rows[0][i]);
+      }
+      return dbResult({ x: { ...r, rows: [r.rows[0]] }, ms: 0 }).results[0];
+    }
+    async raw(opts = {}) {
+      const r = (await dbCall([this]))[0].x;
+      const rows = r.rows.map((row) => row.map(dbValue));
+      return opts.columnNames ? [r.columns, ...rows] : rows;
+    }
+  }
+  const DB = Object.freeze({
+    prepare(sql) { return new PreparedStatement(sql, []); },
+    async batch(stmts) {
+      if (!Array.isArray(stmts) || stmts.length === 0) throw new TypeError("db: batch takes a non-empty array of prepared statements");
+      for (const s of stmts) if (!(s instanceof PreparedStatement)) throw new TypeError("db: batch takes prepared statements (DB.prepare)");
+      return (await dbCall(stmts)).map(dbResult);
+    },
+  });
+
   if (typeof G.DOMException !== "function") {
     G.DOMException = class DOMException extends Error {
       constructor(message = "", name = "Error") { super(message); this.name = name; }
@@ -754,6 +866,7 @@
     console,
     fetch,
     OBJECTS,
+    DB,
     call,
     setTimeout: (fn, ms, ...a) => addTimer(fn, ms, a, false),
     setInterval: (fn, ms, ...a) => addTimer(fn, ms, a, true),
@@ -852,11 +965,12 @@
 
   // ---- the handler
   let app = null;
-  // The handler's env: its environment, and its tenant's object storage.
-  let env = Object.freeze(Object.assign(Object.create(null), N.env, { OBJECTS }));
+  // The handler's env: its environment, its tenant's object storage and
+  // its own database.
+  let env = Object.freeze(Object.assign(Object.create(null), N.env, { OBJECTS, DB }));
   // A layer of a shared base (main.rs) has its own environment.
   function setEnv(e) {
-    env = Object.freeze(Object.assign(Object.create(null), e, { OBJECTS }));
+    env = Object.freeze(Object.assign(Object.create(null), e, { OBJECTS, DB }));
     if (typeof G.process === "object") G.process.env = Object.assign({}, e);
   }
   function init(a) {

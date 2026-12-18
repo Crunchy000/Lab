@@ -21,7 +21,10 @@ fi
 host="$(rustc -vV | sed -n 's/^host: //p')"
 if [[ ${1:-} == test ]]; then
   shift
-  exec cargo test --release --target "$host" "$@"
+  # One test at a time: SQLite is built single-threaded (THREADSAFE=0, as
+  # the task is), so two tests' databases on two threads at once share its
+  # global state unguarded, and now and then crash.
+  exec cargo test --release --target "$host" "$@" -- --test-threads=1
 fi
 arch="${CORE_ARCH:-aarch64}"
 out=../wasilibc/out; [[ $arch == aarch64 ]] || out=../wasilibc/out-$arch

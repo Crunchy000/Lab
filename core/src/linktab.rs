@@ -71,10 +71,12 @@ pub const MAX_TAG: usize = 256;
 /// A listener's service: none (a plain listener, a template's or a copy,
 /// reached by name), or one of the machine's own services, each reached
 /// only through `Table::connect_tagged`, never by name: the egress task's
-/// (`fetch_open`) and the objects task's (`obj_open`).
+/// (`fetch_open`), the objects task's (`obj_open`) and the db task's
+/// (`db_open`).
 pub const SVC_NONE: u8 = 0;
 pub const SVC_EGRESS: u8 = 1;
 pub const SVC_OBJECTS: u8 = 2;
+pub const SVC_DB: u8 = 3;
 
 pub open spec fn other(s: usize) -> usize {
     if s == CONNECTOR { ACCEPTOR } else { CONNECTOR }
@@ -304,7 +306,7 @@ pub struct Listener {
     /// A copy's template listener (`UNBOUND`: none).
     bound: usize,
     /// A machine service's listener (`SVC_EGRESS`, `role=egress`;
-    /// `SVC_OBJECTS`, `role=objects`), or `SVC_NONE`: no task is granted a
+    /// `SVC_OBJECTS`, `role=objects`; `SVC_DB`, `role=db`), or `SVC_NONE`: no task is granted a
     /// service's by name; a run reaches it only through `connect_tagged`.
     svc: u8,
 }
@@ -330,7 +332,7 @@ impl Listener {
         Listener { name, owner, relays, left: None, runner: false, bound: UNBOUND, svc: SVC_NONE }
     }
 
-    /// Service `svc`'s listener (the egress task's, the objects task's),
+    /// Service `svc`'s listener (the egress, objects or db task's),
     /// task `owner`'s: granted to no task by name (no relays), so `find`
     /// and `connect` never reach it; only `connect_tagged` does.
     pub fn service(name: Vec<u8>, owner: u8, svc: u8) -> (r: Listener)
@@ -931,7 +933,7 @@ impl Table {
     }
 
     /// A run's link to a machine service (`fetch_open`: the egress task;
-    /// `obj_open`: the objects task): a link from `caller` to listener
+    /// `obj_open`: the objects task; `db_open`: the db task): a link from `caller` to listener
     /// `j`, of service `svc`, its first bytes `tag`, written here before
     /// `caller` holds its end, so the service reads first the core's word
     /// for who asked, which nothing `caller` writes can come before. Any

@@ -3656,6 +3656,25 @@ pub fn call_cap_of(k: u8) -> u32 {
     registry_entry_of_task(k).map_or(0, |e| if e.call.is_empty() { 0 } else { linux::cap::nr::CALL_MAX })
 }
 
+/// The database calls task `k` may make for each request it serves
+/// (`db_open`): `nr::DB_MAX` if it runs a registry tenant whose line says
+/// `db=`, else none.
+pub fn db_cap_of(k: u8) -> u32 {
+    registry_entry_of_task(k).map_or(0, |e| if e.db.is_some() { linux::cap::nr::DB_MAX } else { 0 })
+}
+
+/// The core's tag on task `k`'s database call (`nr::DB_TAG`): its
+/// tenant's number, its own name (its database is that function's) and
+/// its database's shard, which the db task reads before anything `k`
+/// writes. `None` unless `k` runs a registry tenant whose line says `db=`.
+pub fn db_tag(k: u8) -> Option<Vec<u8>> {
+    let e = registry_entry_of_task(k)?;
+    let shard = e.db?;
+    let mut v = Vec::from(linux::cap::nr::DB_TAG);
+    v.extend_from_slice(format!("{} {} {}\n", e.tenant, e.name, shard).as_bytes());
+    Some(v)
+}
+
 /// The core's tag on task `k`'s call to function `callee`
 /// (`nr::CALL_TAG`): its tenant's number, its own name and the callee's,
 /// which the egress task reads before anything `k` writes. `None` unless
@@ -5980,6 +5999,31 @@ fn links_setup(nproc: usize) {
         for l in mine {
             l.svc = linktab::SVC_OBJECTS;
             println!("ok    objects: process {k} takes the object calls of tenants with obj= on listener {}, reached by no task by name; each call tagged with its tenant", l.name);
+        }
+    }
+    // The db task (`role=db`, `SQLSHARD.md`): its one listener takes the
+    // runs' database calls (`db_open`), which no task reaches by name. It
+    // holds the object store's keys, where each shard's lease and each
+    // database's log are, and reaches the store over its own TCP; it is
+    // not a template or a clone. Its health port is on the same TCP.
+    let dbt: Vec<usize> = (0..nproc.min(MAX_PROCS)).filter(|&k| cmd_words(k, "role=").iter().any(|w| w == "db")).collect();
+    if dbt.len() > 1 {
+        fatal(&format!("processes {dbt:?}: role=db: one db task on a machine"));
+    }
+    if let Some(&k) = dbt.first() {
+        let mine: Vec<&mut links::Listener> = ls.iter_mut().filter(|l| l.owner as usize == k).collect();
+        if mine.len() != 1 || cmd_word(k, "tcp=").as_deref() != Some("own") {
+            fatal(&format!("process {k}: role=db: the db task listens on one listener (listen=NAME) and runs its own TCP (tcp=own)"));
+        }
+        if cmd_word(k, "template=").is_some() || cmd_word(k, "clone_of=").is_some() || cmd_word(k, "runner=").is_some() || cmd_word(k, "builder=").is_some() {
+            fatal(&format!("process {k}: role=db: not a template, clone, builder or runner"));
+        }
+        if cmd_words(k, "role=").iter().any(|w| w == "egress" || w == "objects") {
+            fatal(&format!("process {k}: role=db with role=egress or role=objects: one service a task"));
+        }
+        for l in mine {
+            l.svc = linktab::SVC_DB;
+            println!("ok    db: process {k} takes the database calls of tenants with db= on listener {}, reached by no task by name; each call tagged with its function and shard", l.name);
         }
     }
     // The copies of one gateway: one tenant, one shared port.

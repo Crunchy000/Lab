@@ -276,11 +276,28 @@ pub const CALL_TAG: &[u8] = b"LAB-CALL/1 ";
 /// when the link does. Counted as `fetch_open` is, against its tenant's
 /// `obj=`, at most `FETCH_MAX_OPEN` open at once. `NOTCAPABLE`: no `obj=`,
 /// not serving a request, or no objects task; `DQUOT`, `BUSY`, `AGAIN` as
-/// for `fetch_open`. (89 is `db_open`'s, 90 a call to another function's.)
+/// for `fetch_open`.
 pub const OBJ_OPEN: u64 = 91;
 /// What the core's tag on an object call's link starts with: `OBJ_TAG`,
 /// the tenant's number, a space, its name, a newline.
 pub const OBJ_TAG: &[u8] = b"LAB-OBJ/1 ";
+/// `db_open(*fd: u32)`: a database call (`SQLSHARD.md`): the connecting
+/// end of a link to the machine's db task (`role=db`), which runs the
+/// batch on the run's own function's database, always non-blocking. The
+/// core has written `DB_TAG`, the caller's tenant, its name and its
+/// database's shard first; the caller then writes one batch (`POST /`,
+/// a JSON body: `linux/db/src/wire.rs`) and reads one answer, which ends
+/// when the link does. At most `DB_MAX` for each request it serves, open
+/// at once at most `FETCH_MAX_OPEN`. `NOTCAPABLE`: no `db=` on its
+/// registry line, not serving a request, or no db task; `DQUOT`, `BUSY`,
+/// `AGAIN` as for `fetch_open`.
+pub const DB_OPEN: u64 = 89;
+/// The most database calls a run makes for each request it serves.
+pub const DB_MAX: u32 = 32;
+/// What the core's tag on a database call's link starts with: `DB_TAG`,
+/// the tenant's number, a space, the function's name, a space, its
+/// shard (`db=`), a newline.
+pub const DB_TAG: &[u8] = b"LAB-DB/1 ";
 
 /// A `core_codewant` record's size, and its flags.
 pub const CODE_REC: usize = 4 + 4 + 8 + 32 + 64;

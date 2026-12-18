@@ -10,7 +10,8 @@
 //! * **Requests.** Each run of a function with a database (`db=N` on its
 //!   registry line) opens a link here with `db_open`; the core writes its
 //!   tag first, `LAB-DB/1 TENANT NAME SHARD`, and the run writes one JSON
-//!   batch and shuts its side (`db::wire`). The database is `db/NAME/` in
+//!   batch as `POST /` with its length (`db::wire`); the answer ends the
+//!   link. The database is `db/NAME/` in
 //!   the store. A request for a shard this node does not serve wakes that
 //!   shard's lease and waits up to 2 s for it; then it is answered `retry`.
 //! * **Group commit.** One group in flight per database (`db::shelf`);
@@ -311,7 +312,6 @@ async fn serve(st: Rc<State>, link: Link) {
     let until = now_us() + REQUEST_S * 1_000_000;
     let mut inb: Vec<u8> = Vec::new();
     let mut buf = alloc::vec![0u8; 64 << 10];
-    let mut eof = false;
     let (name, shard, at) = loop {
         match tag(&inb) {
             Some(Ok(t)) => break t,
@@ -323,18 +323,26 @@ async fn serve(st: Rc<State>, link: Link) {
             _ => return,
         }
     };
-    // The batch, to the end of the run's side.
-    while !eof {
-        if inb.len() - at > MAX_REQUEST {
-            return answer(&link, &Answer::Sql("the batch is over 4 MiB".into())).await;
+    // The request: its head, then content-length bytes of body.
+    let (start, len) = loop {
+        match wire::request_head(&inb[at..]) {
+            Some(Ok((_, n))) if n > MAX_REQUEST => return answer(&link, &Answer::Sql("the batch is over 4 MiB".into())).await,
+            Some(Ok((b, n))) => break (at + b, n),
+            Some(Err(e)) => return answer(&link, &Answer::Sql(e)).await,
+            None => {}
         }
         match exec::deadline(until, link.read(&mut buf)).await {
-            Some(Ok(0)) => eof = true,
-            Some(Ok(n)) => inb.extend_from_slice(&buf[..n]),
+            Some(Ok(n)) if n > 0 => inb.extend_from_slice(&buf[..n]),
+            _ => return,
+        }
+    };
+    while inb.len() < start + len {
+        match exec::deadline(until, link.read(&mut buf)).await {
+            Some(Ok(n)) if n > 0 => inb.extend_from_slice(&buf[..n]),
             _ => return,
         }
     }
-    let batch = match wire::parse_request(&inb[at..]) {
+    let batch = match wire::parse_request(&inb[start..start + len]) {
         Ok(b) => b,
         Err(e) => return answer(&link, &Answer::Sql(e)).await,
     };
@@ -370,7 +378,7 @@ async fn serve(st: Rc<State>, link: Link) {
 }
 
 async fn answer(link: &Link, a: &Answer) {
-    let _ = link.write_all(&wire::encode_answer(a)).await;
+    let _ = link.write_all(&wire::http_answer(a)).await;
     link.shutdown();
 }
 
@@ -398,11 +406,27 @@ async fn worker(st: Rc<State>, name: String) {
                 shelf.group(&st.store, epoch, &batches, move || serving(&st2, shard) == Some(epoch)).await
             }
         };
+        if let Some(n) = shelf.note() {
+            say(&format!("{name}: {n}"));
+        }
+        let (mut ok, mut sql, mut retry, mut unknown) = (0, 0, 0, 0);
+        for a in &answers {
+            match a {
+                Answer::Results(_) => ok += 1,
+                Answer::Sql(_) => sql += 1,
+                Answer::Retry(_) => retry += 1,
+                Answer::Unknown(_) => unknown += 1,
+            }
+        }
+        let at = shelf.last().map_or(String::from("-"), |n| n.to_string());
+        say(&format!("{name}: a group of {}: {ok} ok, {sql} sql, {retry} retry, {unknown} unknown; log at record {at}", answers.len()));
         for (w, a) in waiting.iter().zip(answers) {
             w.reply.give(a);
         }
-        if let Err(e) = shelf.snapshot_if_due(&st.store).await {
-            say(&format!("{name}: a snapshot: {e}"));
+        match shelf.snapshot_if_due(&st.store).await {
+            Ok(true) => say(&format!("{name}: a snapshot at record {}", shelf.last().unwrap_or(0))),
+            Ok(false) => {}
+            Err(e) => say(&format!("{name}: a snapshot: {e}")),
         }
         st.dbs.borrow_mut().get_mut(&name).unwrap().shelf = Some(shelf);
     }
