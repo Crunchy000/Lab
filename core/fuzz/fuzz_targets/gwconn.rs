@@ -206,6 +206,7 @@ fuzz_target!(|data: &[u8]| {
                 step = c.next();
             }
             Then::Go => step = c.next(),
+            Then::Upgrade => unreachable!("no request here asks to upgrade, and no handler's head is a 101"),
             Then::Open => {
                 let k = opened.len();
                 assert!(k < n, "a link for a request the client never sent");

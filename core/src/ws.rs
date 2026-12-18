@@ -45,6 +45,9 @@
 //!   it before the next header (`Session`'s invariant, `wf`), so neither
 //!   side can make the gateway emit bytes that the other reads as a header
 //!   of its choosing.
+//! * **A clean close never follows a cut frame**: whenever a session ends
+//!   with `Close`, no frame to the client is part way through
+//!   (`frame_part` is None); one that is ends with a reset.
 //!
 //! Which tenant a session talks to is not this file's business: a session
 //! has one link, the one the verified `gateway::Conn` opened for the
@@ -998,6 +1001,27 @@ impl Session {
         Step { to_handler: Vec::new(), shut_handler: false, to_client: Vec::new(), then: Then::Reset }
     }
 
+    /// The session is over: close once `th` and `tc` are written, unless a
+    /// frame to the client is part way through (then a reset: a client is
+    /// never left with a cut frame and a clean close).
+    fn ended(&mut self, th: Vec<u8>, tc: Vec<u8>, shut: bool) -> (r: Step)
+        requires
+            old(self).inv(),
+            old(self).done,
+        ensures
+            final(self).inv(),
+            final(self).done,
+            final(self).c == old(self).c && final(self).h == old(self).h,
+            r.then is Close || r.then is Reset,
+            r.then is Close ==> final(self).frame_part() is None && r.to_handler == th && r.to_client == tc,
+            r.then is Reset ==> r.to_handler@.len() == 0 && r.to_client@.len() == 0,
+    {
+        if self.h.mid_exec() {
+            return self.reset();
+        }
+        Step { to_handler: th, shut_handler: shut, to_client: tc, then: Then::Close }
+    }
+
     /// Fail the WebSocket (RFC 6455 7.1.7): a close frame with `code`
     /// (unless one went), the link shut, the end; or Reset, if a frame to
     /// the client is part way through.
@@ -1159,6 +1183,7 @@ impl Session {
         requires
             old(self).inv(),
         ensures
+            r.then is Close ==> final(self).frame_part() is None,
             final(self).inv(),
             r.then is Wait || r.then is Close || r.then is Reset,
             !(r.then is Reset) ==> final(self).sent_to_handler() == old(self).sent_to_handler() + r.to_handler@,
@@ -1196,13 +1221,16 @@ impl Session {
                     return Step { to_handler: th, shut_handler: true, to_client: tc, then: Then::Wait };
                 },
                 End::Close => {
-                    return Step { to_handler: th, shut_handler: true, to_client: tc, then: Then::Close };
+                    return self.ended(th, tc, true);
                 },
                 End::Fail(code) => {
                     let ghost (c2, g2) = (tc@, self.h.all@);
                     let t = self.fail(code, &mut tc);
                     proof { if t is Close { lemma_grew_base(tc0, c2, tc@, g2, self.h.all@); } }
-                    return Step { to_handler: th, shut_handler: true, to_client: tc, then: t };
+                    if matches!(t, Then::Close) {
+                        return self.ended(th, tc, true);
+                    }
+                    return self.reset();
                 },
                 End::Reset => {
                     return self.reset();
@@ -1294,6 +1322,7 @@ impl Session {
         requires
             old(self).inv(),
         ensures
+            r.then is Close ==> final(self).frame_part() is None,
             final(self).inv(),
             r.then is Wait || r.then is Close || r.then is Reset,
             !(r.then is Reset) ==> final(self).sent_to_handler() == old(self).sent_to_handler() + r.to_handler@,
@@ -1322,13 +1351,16 @@ impl Session {
             match e {
                 End::Go => {},
                 End::Close => {
-                    return Step { to_handler: Vec::new(), shut_handler: false, to_client: tc, then: Then::Close };
+                    return self.ended(Vec::new(), tc, false);
                 },
                 End::Fail(code) => {
                     let ghost (c2, g2) = (tc@, self.h.all@);
                     let t = self.fail(code, &mut tc);
                     proof { if t is Close { lemma_grew_base(tc0, c2, tc@, g2, self.h.all@); } }
-                    return Step { to_handler: Vec::new(), shut_handler: true, to_client: tc, then: t };
+                    if matches!(t, Then::Close) {
+                        return self.ended(Vec::new(), tc, true);
+                    }
+                    return self.reset();
                 },
                 _ => {
                     return self.reset();
@@ -1347,6 +1379,7 @@ impl Session {
         requires
             old(self).inv(),
         ensures
+            r.then is Close ==> final(self).frame_part() is None,
             final(self).inv(),
             r.then is Wait || r.then is Close || r.then is Reset,
             !(r.then is Reset) ==> final(self).sent_to_handler() == old(self).sent_to_handler() + r.to_handler@,
@@ -1388,6 +1421,7 @@ impl Session {
         requires
             old(self).inv(),
         ensures
+            r.then is Close ==> final(self).frame_part() is None,
             final(self).inv(),
             r.then is Close || r.then is Reset,
             final(self).sent_to_handler() == old(self).sent_to_handler(),
@@ -1395,7 +1429,10 @@ impl Session {
             r.to_handler@.len() == 0 && r.to_client@.len() == 0,
             final(self).is_done(),
     {
-        if self.done {
+        // A frame to the client part way through: a reset, not a close
+        // after a cut frame (the fuzzer's find: a client's close held
+        // behind a handler's frame, then the timeout).
+        if self.done || self.h.mid_exec() {
             return self.reset();
         }
         let shut = !self.h_shut;
@@ -1411,6 +1448,7 @@ impl Session {
         requires
             old(self).inv(),
         ensures
+            r.then is Close ==> final(self).frame_part() is None,
             final(self).inv(),
             r.then is Wait || r.then is Close || r.then is Reset,
             !(r.then is Reset) ==> final(self).sent_to_handler() == old(self).sent_to_handler() + r.to_handler@,
@@ -1439,6 +1477,7 @@ impl Session {
         requires
             old(self).inv(),
         ensures
+            r.then is Close ==> final(self).frame_part() is None,
             final(self).inv(),
             r.then is Close || r.then is Reset,
             final(self).sent_to_handler() == old(self).sent_to_handler(),
