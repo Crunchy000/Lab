@@ -489,17 +489,31 @@ impl Fuzz {
             }
             nr::PATH_OPEN => {
                 // The block of nine arguments at p + 512, the path at p.
-                let len = self.path(p);
                 let blk = p + 512;
-                let fd = self.fd();
-                let oflags = if self.r.chance(3) { self.r.next() & 0xf } else { self.r.pick(&[0, nr::OFLAGS_DIRECTORY]) };
-                let rights = if self.r.chance(3) { self.r.next() } else { nr::RIGHTS_RO_FILE };
-                let fdflags = if self.r.chance(5) { self.r.next() & 0x1f } else { 0 };
-                let (pp, pl) = if self.r.chance(10) { (self.ptr(64), self.len()) } else { (p, len) };
-                for (k, v) in [fd, 0, pp, pl, oflags, rights, rights, fdflags, self.out()].into_iter().enumerate() {
+                // A file it may read, opened as it should be, until a read
+                // has worked and then one in eight: random paths,
+                // descriptors and flags open a file seldom, and some seeds
+                // none in a run (CI seed 860).
+                let unread = self.ok.get(nr::FD_READ as usize).is_some_and(|&o| o == 0);
+                let plain = (unread || self.r.chance(8)) && self.keep[0] != u64::MAX;
+                let len = if plain {
+                    let f: &[u8] = self.r.pick(&[&b"hosts"[..], b"motd"]);
+                    let o = (p - self.arena) as usize;
+                    self.mem()[o..o + f.len()].copy_from_slice(f);
+                    f.len() as u64
+                } else {
+                    self.path(p)
+                };
+                let fd = if plain { self.keep[0] } else { self.fd() };
+                let oflags = if plain { 0 } else if self.r.chance(3) { self.r.next() & 0xf } else { self.r.pick(&[0, nr::OFLAGS_DIRECTORY]) };
+                let rights = if plain || !self.r.chance(3) { nr::RIGHTS_RO_FILE } else { self.r.next() };
+                let fdflags = if !plain && self.r.chance(5) { self.r.next() & 0x1f } else { 0 };
+                let (pp, pl) = if !plain && self.r.chance(10) { (self.ptr(64), self.len()) } else { (p, len) };
+                let opened = if plain { blk + 72 } else { self.out() };
+                for (k, v) in [fd, 0, pp, pl, oflags, rights, rights, fdflags, opened].into_iter().enumerate() {
                     self.put_u64(blk + 8 * k as u64, v);
                 }
-                a[0] = if self.r.chance(10) { self.ptr(72) } else { blk };
+                a[0] = if !plain && self.r.chance(10) { self.ptr(72) } else { blk };
                 let r = unsafe { call(n, &a) };
                 self.count(n, r);
                 // Read what it opened: a random descriptor rarely lands on
@@ -513,9 +527,14 @@ impl Fuzz {
                         self.put_u64(p, buf);
                         let len = 1 + self.r.below(64);
                         self.put_u64(p + 8, len);
-                        let out = self.out();
-                        let r = unsafe { call(nr::FD_READ, &[fd, p, 1, out]) };
+                        let r = unsafe { call(nr::FD_READ, &[fd, p, 1, blk + 80]) };
                         self.count(nr::FD_READ, r);
+                        // Its own opens closed again, so they never fill
+                        // the table.
+                        if plain {
+                            let r = unsafe { call(nr::FD_CLOSE, &[fd]) };
+                            self.count(nr::FD_CLOSE, r);
+                        }
                     }
                 }
                 return;
