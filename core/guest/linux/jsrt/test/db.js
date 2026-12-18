@@ -13,6 +13,9 @@
 //   /many?n=N              N reads in a row: how many worked, the error
 //   /refused               BEGIN, PRAGMA writable_schema, ATTACH: refused
 //   /raw                   raw() with column names
+//   /call?fn=F&path=P      call function F (call=) at path P: its status
+//                          and JSON
+//   /hello                 no database: {ok: true}
 //
 // A call that fails answers {ok: false, error, kind}.
 const D = (env) => env.DB;
@@ -89,6 +92,12 @@ async function route(url, env) {
       }
       return { ok: true, ...out };
     }
+    case "/call": {
+      const r = await call(p.get("fn"), p.get("path"));
+      return { ok: true, status: r.status, body: await r.json() };
+    }
+    case "/hello":
+      return { ok: true, hello: "from a function without a database" };
     case "/raw": {
       const r = await db.prepare("SELECT k, v FROM kv WHERE k IN ('a', 'b') ORDER BY k").raw({ columnNames: true });
       return { ok: true, raw: r };

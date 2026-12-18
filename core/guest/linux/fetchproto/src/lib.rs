@@ -52,7 +52,8 @@ pub const TAG: &[u8] = b"LAB-FETCH/1 ";
 
 /// The core's tag on a call to another function (`call_open`): `CALL_TAG`,
 /// the caller's tenant number, a space, its name, a space, the function
-/// called, a newline.
+/// called, and, if that function has a database (`db` on its line), a
+/// space and `db`; a newline.
 pub const CALL_TAG: &[u8] = b"LAB-CALL/1 ";
 
 /// What starts an error answer.
@@ -144,6 +145,9 @@ pub struct Tag {
     /// the caller's line lets it call. `None`: an outgoing request
     /// (`TAG`).
     pub callee: Option<String>,
+    /// The called function has a database: the call runs on the node that
+    /// holds its lease (`SQLSHARD.md`, "Calls between functions").
+    pub db: bool,
     /// The tag's length in bytes, its newline included.
     pub len: usize,
 }
@@ -160,7 +164,7 @@ fn tag_name(n: &str) -> bool {
 pub fn tag(b: &[u8]) -> Option<Result<Tag, ()>> {
     let nl = match b.iter().position(|&c| c == b'\n') {
         Some(i) => i,
-        None => return if b.len() > CALL_TAG.len() + 4 + 64 + 1 + 64 { Some(Err(())) } else { None },
+        None => return if b.len() > CALL_TAG.len() + 4 + 64 + 1 + 64 + 3 { Some(Err(())) } else { None },
     };
     let line = &b[..nl];
     let (rest, call) = match (line.strip_prefix(TAG), line.strip_prefix(CALL_TAG)) {
@@ -171,19 +175,24 @@ pub fn tag(b: &[u8]) -> Option<Result<Tag, ()>> {
     let Ok(text) = core::str::from_utf8(rest) else { return Some(Err(())) };
     let Some((t, names)) = text.split_once(' ') else { return Some(Err(())) };
     let Ok(t) = t.parse::<u8>() else { return Some(Err(())) };
-    let (name, callee) = if call {
+    let (name, callee, db) = if call {
         let Some((n, c)) = names.split_once(' ') else { return Some(Err(())) };
+        let (c, db) = match c.split_once(' ') {
+            Some((c, "db")) => (c, true),
+            Some(_) => return Some(Err(())),
+            None => (c, false),
+        };
         if !tag_name(c) {
             return Some(Err(()));
         }
-        (n, Some(String::from(c)))
+        (n, Some(String::from(c)), db)
     } else {
-        (names, None)
+        (names, None, false)
     };
     if !tag_name(name) {
         return Some(Err(()));
     }
-    Some(Ok(Tag { tenant: t, name: String::from(name), callee, len: nl + 1 }))
+    Some(Ok(Tag { tenant: t, name: String::from(name), callee, db, len: nl + 1 }))
 }
 
 // ------------------------------------------------------------- requests --

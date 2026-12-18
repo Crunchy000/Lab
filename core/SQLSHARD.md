@@ -300,15 +300,21 @@ takes one more kind of listener (`SVC_DB`, beside `SVC_EGRESS` and
 
 **Calls between functions** (`call_open`, call 90) stay on the caller's
 node unless the callee's database is held by another node (matt's rule,
-2026-12-17). For a callee with a database, the egress task asks its own
-node's db task where that database is: held here, or held by no one (its
-lease lapsed, was released or was never taken), and the call runs on this
-node, its first database call taking the lease if it is free; held by
-another node, and the egress task sends the call to that node, at the
-address in its lease (`Lease::elsewhere`), retrying the 503 a node gives
-while a lease moves. A callee with no database runs locally as today.
-Each hop of a chain decides on the node it runs on, and the answer comes
-from the lease as the db task last read it.
+2026-12-17). The core's tag on a call to a function whose line says `db`
+ends with `db`; for those, the egress task asks its own node's db task
+(a second listener, `DB NAME`) where that database is. Held here, or by
+no one this node knows of (its lease lapsed, released, never taken, or
+not read here yet: the question reads no lease), and the call runs on
+this node, as any other; its database calls then find the owner and go
+there ("Batches from any node"), and the next call knows it. Held by
+another node, and the egress task sends the call to that node's gateway
+as `CALLEE.DOMAIN` (`call_url=`), at the address in the lease
+(`Lease::elsewhere`) with the gateway's port, or the one `call_map=`
+gives for that address (behind NAT, as in the test). A call that cannot
+reach that node (no connection, nothing sent) runs here after all. A
+callee with no database runs locally as today. Each hop of a chain
+decides on the node it runs on. `guest/dbcalls.sh` checks it on two
+nodes.
 
 **Python and JavaScript** get a batch API in the shape of D1's: a call
 runs a list of statements with their parameters as one transaction and
@@ -421,8 +427,10 @@ endpoint is an address, resolved when the command line is written).
    the db task is HTTP/1.1-shaped (`POST /` with a JSON body, the answer
    chunked), so the runtimes read it with the parser they use for
    `fetch()`, which is already fuzzed.
-4. [ ] The egress task routing calls to a callee whose database another
-   node holds, to the address in its lease.
+4. [x] The egress task routing calls to a callee whose database another
+   node holds, to that node's gateway at the address in its lease: `db`
+   at the end of the call's tag, the db task's second listener answering
+   where a database is, `guest/dbcalls.sh` on two nodes.
 5. [x] The batch API for Python (`lab_db`, the same shape as `env.DB`),
    end to end on QEMU: `guest/db.sh` runs every check for both languages.
 6. [ ] The AWS driver: one target group of every node, health checks on
