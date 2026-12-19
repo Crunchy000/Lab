@@ -73,3 +73,27 @@ for q in "describe-vpcs --query Vpcs[].VpcId" "describe-internet-gateways --quer
   [[ -z $r ]] || fail "left after sweep ($q): $r"
 done
 echo "ok    sweep: a run left half made (a VPC, a gateway never attached, a volume, a key) is deleted"
+
+# The db cluster's own resources (lab-aws boot-db): the run's bucket, the
+# instance role with S3 on that bucket only, its profile, the target group
+# (/health on 8091) and the internal ALB; then down deletes them all.
+"$here/lab-aws" up --native 2> "$tmp/up-native" || { cat "$tmp/up-native"; fail "up --native"; }
+run="$(basename "$(readlink "$tmp/home/current")")"
+"$here/lab-aws" db-infra 2> "$tmp/db-infra" || { cat "$tmp/db-infra"; fail "db-infra"; }
+aws s3api head-bucket --bucket "$run-db" > /dev/null || fail "no bucket $run-db"
+aws s3api get-bucket-tagging --bucket "$run-db" --output text | grep -q "$run" || fail "the bucket is not tagged with its run"
+aws iam get-role-policy --role-name "$run-db" --policy-name "$run-db" --output json | grep -q "arn:aws:s3:::$run-db/\*" || fail "the role's policy is not the run's bucket alone"
+aws iam get-instance-profile --instance-profile-name "$run-db" --query 'InstanceProfile.Roles[0].RoleName' --output text | grep -qx "$run-db" || fail "no instance profile with the role"
+tg="$(aws elbv2 describe-target-groups --names "$run-tg" --query 'TargetGroups[0].[HealthCheckPort,HealthCheckPath,Port]' --output text)"
+[[ $(tr -s '\t ' ' ' <<< "$tg") == "8091 /health 8080" ]] || fail "the target group checks $tg, not 8091 /health with traffic on 8080"
+[[ $(aws elbv2 describe-load-balancers --names "$run-db" --query 'LoadBalancers[0].Scheme' --output text) == internal ]] || fail "the ALB is not internal"
+echo "ok    db-infra: the run's bucket, a role for S3 on it alone and its profile, a target group checking /health on 8091, an internal ALB"
+echo lease > "$tmp/lease" && aws s3api put-object --bucket "$run-db" --key db/d0/lease --body "$tmp/lease" > /dev/null
+"$here/lab-aws" down 2> "$tmp/down-native" || { cat "$tmp/down-native"; fail "down (native)"; }
+aws s3api head-bucket --bucket "$run-db" > /dev/null 2>&1 && fail "the bucket $run-db is left after down"
+aws iam get-role --role-name "$run-db" > /dev/null 2>&1 && fail "the role $run-db is left after down"
+aws iam get-instance-profile --instance-profile-name "$run-db" > /dev/null 2>&1 && fail "the instance profile $run-db is left after down"
+aws elbv2 describe-load-balancers --names "$run-db" > /dev/null 2>&1 && fail "the ALB $run-db is left after down"
+aws elbv2 describe-target-groups --names "$run-tg" > /dev/null 2>&1 && fail "the target group $run-tg is left after down"
+[[ $(count describe-vpcs --filters "Name=tag:lab-run,Values=$run" --query 'Vpcs[].VpcId') == 0 ]] || fail "the VPC is left after down"
+echo "ok    down: the db cluster's bucket (with what was in it), role, profile, target group and ALB deleted with the run"
