@@ -23,6 +23,8 @@
 #                                      server on the network card, its address from DHCP) or disk (a raw
 #                                      region on a data volume, checked across a stop and start, and timed)
 #                                      or node (objstore and sqlrep: lab-aws boot-cluster)
+#                                      or db (built here, not nightly: the gateway, the registry's
+#                                      runtime, the egress and db tasks, on an S3 bucket of the run's own)
 #   lab-aws boot-native [TYPE]         boot that AMI as an instance (default c7g.medium, at 10.42.1.50) and
 #                                      read its console; with web, the helper talks HTTP to it, then /quit;
 #                                      with disk, a data volume is attached and the instance booted twice
@@ -31,6 +33,12 @@
 #                                      running objstore and sqlrep as the node its address names; the
 #                                      helper checks the cluster (driver/nodecheck.py), then all three
 #                                      are terminated
+#   lab-aws boot-db [TYPE]             with the db AMI: three instances (default c7g.large) at
+#                                      10.42.1.51, 10.42.2.51, 10.42.3.51 behind one internal ALB (one
+#                                      target group, its health check /health on 8091), their S3 keys
+#                                      from an instance role; the helper checks the databases through
+#                                      the ALB (driver/dbcheck.py), the node holding d0 is stopped, the
+#                                      helper checks the takeover; then all three are terminated
 #   lab-aws native stage|scenario NAME... | all
 #                                      with the node AMI: the driver's stages and scenarios against
 #                                      three native nodes (10.42.1.51, 10.42.2.51, 10.42.3.51, one per
@@ -502,6 +510,8 @@ down_run() { # down_run RUN: delete by tag, whatever state the run is in
     ec2 wait instance-terminated --instance-ids $ids
     say "terminated: $(tr '\t\n' '  ' <<< "$ids")"
   fi
+  # The db cluster's: its load balancer holds network interfaces in the VPC.
+  db_down "$run"
   local x
   for x in $(txt ec2 describe-images --owners self "${f[@]}" --query 'Images[].ImageId' | nonone); do say "deregistering $x"; quiet ec2 deregister-image --image-id "$x"; done
   for x in $(txt ec2 describe-snapshots --owner-ids self "${f[@]}" --query 'Snapshots[].SnapshotId' | nonone); do say "deleting $x"; quiet ec2 delete-snapshot --snapshot-id "$x"; done
@@ -573,8 +583,12 @@ cmd_ami() {
     web) file="core-graviton-web.raw.zst" ;;
     disk) file="core-graviton-disk.raw.zst" ;;
     node) file="core-graviton-node.raw.zst" ;;
-    *) die "lab-aws ami [hello|web|disk|node]" ;;
+    db) file="core-graviton-db.raw.zst" ;;
+    *) die "lab-aws ami [hello|web|disk|node|db]" ;;
   esac
+  # db: built here (its stage names the run's bucket and the S3 address),
+  # then copied to the client.
+  [[ $img == db ]] && db_image "$file"
   local end=$((SECONDS + 600))
   until on client test -e /var/lib/lab/cloud-init-done 2>/dev/null; do
     (( SECONDS < end )) || die "client: not ready after 10 minutes"
@@ -590,7 +604,9 @@ cmd_ami() {
   ec2 attach-volume --volume-id "$vol" --instance-id "$(host_of client 1)" --device /dev/sdg > /dev/null
   ec2 wait volume-in-use --volume-ids "$vol"
   say "writing $file (nightly) to $vol on the client"
-  on client "set -e; cd /tmp; rm -f $file SHA256SUMS-graviton; curl -fsSLO $RELEASE/$file; curl -fsSLO $RELEASE/SHA256SUMS-graviton; sha256sum -c --ignore-missing SHA256SUMS-graviton; \
+  local fetch="rm -f $file SHA256SUMS-graviton; curl -fsSLO $RELEASE/$file; curl -fsSLO $RELEASE/SHA256SUMS-graviton; sha256sum -c --ignore-missing SHA256SUMS-graviton"
+  [[ $img == db ]] && fetch="test -s $file"
+  on client "set -e; cd /tmp; $fetch; \
     dev=\$(readlink -f /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${vol/-/}); for k in \$(seq 30); do [ -b \"\$dev\" ] && break; sleep 1; dev=\$(readlink -f /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${vol/-/}); done; \
     zstd -dc $file | sudo dd of=\$dev bs=4M oflag=direct conv=sparse status=none; sync"
   ec2 detach-volume --volume-id "$vol" > /dev/null
@@ -612,6 +628,175 @@ cmd_ami() {
   save IMAGE "$img"
   say "AMI $ami registered ($img; deleted by lab-aws down)"
 }
+
+# ------------------------------------------------------ the db cluster --
+# The run's own bucket for the db task (SQLSHARD.md): its leases, logs and
+# snapshots. S3 Standard, in the run's region; deleted, emptied, by down.
+db_bucket() { echo "$RUN-db"; }
+db_bucket_make() { # the run's bucket, made if it is not there yet (tagged, no public access)
+  local b; b="$(db_bucket)"
+  if ! aws --region "$REGION" s3api head-bucket --bucket "$b" > /dev/null 2>&1; then
+    if [[ $REGION == us-east-1 ]]; then aws --region "$REGION" s3api create-bucket --bucket "$b" > /dev/null
+    else aws --region "$REGION" s3api create-bucket --bucket "$b" --create-bucket-configuration "LocationConstraint=$REGION" > /dev/null; fi
+    aws --region "$REGION" s3api put-bucket-tagging --bucket "$b" --tagging "TagSet=[{Key=lab,Value=$TAG},{Key=lab-run,Value=$RUN}]"
+    aws --region "$REGION" s3api put-public-access-block --bucket "$b" \
+      --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+  fi
+  save DB_BUCKET "$b"
+}
+db_image() { # db_image FILE: the db image built here, its stage naming the bucket, copied to the client as /tmp/FILE
+  local file="$1" b ip host
+  for t in cargo sgdisk mkfs.vfat mcopy zstd; do need "$t" "images/graviton.sh builds the db image here: the repository's Rust toolchain, gdisk, dosfstools, mtools, zstd"; done
+  db_bucket_make
+  b="$DB_BUCKET"
+  # A task looks up no names: S3's address, resolved now (it stays good
+  # for hours, longer than a run), with its name for TLS and signing.
+  host="s3.$REGION.amazonaws.com"
+  ip="${LAB_DB_S3_IP:-$(python3 -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$host")}"
+  local store="s3://$b/db?endpoint=https://$ip&host=$host&region=$REGION&keys=imds"
+  save DB_STORE "$store"
+  say "building the db image here (bucket $b, S3 at $ip as $host; its keys from the instances' role)"
+  mkdir -p "$S/db-image"
+  DB_STORE="$store" "$core/images/graviton.sh" db "$S/db-image" >&2
+  zstd -q -f -T0 -3 "$S/db-image/core-graviton.raw" -o "$S/db-image/$file"
+  sshopts
+  scp -q "${SSHOPTS[@]}" "$S/db-image/$file" "ubuntu@$(host_of client 3):/tmp/$file"
+}
+
+DB_NAME() { echo "$RUN-db"; }   # the ALB, the instance role and its profile
+DB_TG() { echo "$RUN-tg"; }     # the target group
+elb() { aws --region "$REGION" elbv2 "$@"; }
+
+db_infra() { # the instance role (S3 on the run's bucket only) and the ALB with its target group; their names in the run's env
+  local n tg lb b
+  db_bucket_make
+  n="$(DB_NAME)"; b="$DB_BUCKET"
+  if ! aws iam get-role --role-name "$n" > /dev/null 2>&1; then
+    aws iam create-role --role-name "$n" --description "lab-aws $RUN: the db nodes' S3 keys" \
+      --tags "Key=lab,Value=$TAG" "Key=lab-run,Value=$RUN" \
+      --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}' > /dev/null
+  fi
+  aws iam put-role-policy --role-name "$n" --policy-name "$n" --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[
+    {\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],\"Resource\":\"arn:aws:s3:::$b/*\"},
+    {\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"arn:aws:s3:::$b\"}]}"
+  if ! aws iam get-instance-profile --instance-profile-name "$n" > /dev/null 2>&1; then
+    aws iam create-instance-profile --instance-profile-name "$n" --tags "Key=lab,Value=$TAG" "Key=lab-run,Value=$RUN" > /dev/null
+    aws iam add-role-to-instance-profile --instance-profile-name "$n" --role-name "$n"
+  fi
+  save DB_PROFILE "$n"
+  # One target group of every node: requests to the gateways on 8080, the
+  # health check the db task's /health on 8091, every 5 s.
+  tg="$(txt elb describe-target-groups --names "$(DB_TG)" --query 'TargetGroups[0].TargetGroupArn' 2>/dev/null | nonone || true)"
+  if [[ -z $tg ]]; then
+    tg="$(txt elb create-target-group --name "$(DB_TG)" --protocol HTTP --port 8080 --vpc-id "$VPC" --target-type instance \
+           --health-check-protocol HTTP --health-check-port 8091 --health-check-path /health \
+           --health-check-interval-seconds 5 --health-check-timeout-seconds 2 --healthy-threshold-count 2 --unhealthy-threshold-count 2 \
+           --tags "Key=lab,Value=$TAG" "Key=lab-run,Value=$RUN" --query 'TargetGroups[0].TargetGroupArn')"
+    elb modify-target-group-attributes --target-group-arn "$tg" --attributes Key=deregistration_delay.timeout_seconds,Value=5 > /dev/null
+  fi
+  save DB_TG_ARN "$tg"
+  # Internal: only the run's instances reach it (its security group).
+  lb="$(txt elb describe-load-balancers --names "$n" --query 'LoadBalancers[0].LoadBalancerArn' 2>/dev/null | nonone || true)"
+  if [[ -z $lb ]]; then
+    # shellcheck disable=SC2086
+    lb="$(txt elb create-load-balancer --name "$n" --scheme internal --type application --subnets $SUBNETS --security-groups "$SG" \
+           --tags "Key=lab,Value=$TAG" "Key=lab-run,Value=$RUN" --query 'LoadBalancers[0].LoadBalancerArn')"
+    elb create-listener --load-balancer-arn "$lb" --protocol HTTP --port 80 --default-actions "Type=forward,TargetGroupArn=$tg" > /dev/null
+  fi
+  save DB_LB_ARN "$lb"
+  save DB_LB_DNS "$(txt elb describe-load-balancers --load-balancer-arns "$lb" --query 'LoadBalancers[0].DNSName')"
+  say "db: role and instance profile $n (S3 on $b only), target group $(DB_TG) (/health on 8091), internal ALB $n at $DB_LB_DNS"
+}
+
+db_down() { # db_down RUN: the ALB, its target group, the role and profile, the bucket (emptied)
+  local run="$1" n="$1-db" lb tg
+  lb="$(txt elb describe-load-balancers --names "$n" --query 'LoadBalancers[0].LoadBalancerArn' 2>/dev/null | nonone || true)"
+  if [[ -n $lb ]]; then
+    say "deleting load balancer $n"
+    quiet elb delete-load-balancer --load-balancer-arn "$lb"
+    quiet elb wait load-balancers-deleted --load-balancer-arns "$lb"
+  fi
+  tg="$(txt elb describe-target-groups --names "$run-tg" --query 'TargetGroups[0].TargetGroupArn' 2>/dev/null | nonone || true)"
+  if [[ -n $tg ]]; then
+    say "deleting target group $run-tg"
+    local k
+    for k in 1 2 3 4 5 6; do elb delete-target-group --target-group-arn "$tg" > /dev/null 2>&1 && break; sleep 5; done
+  fi
+  if aws iam get-instance-profile --instance-profile-name "$n" > /dev/null 2>&1; then
+    say "deleting instance profile and role $n"
+    quiet aws iam remove-role-from-instance-profile --instance-profile-name "$n" --role-name "$n"
+    quiet aws iam delete-instance-profile --instance-profile-name "$n"
+  fi
+  quiet aws iam delete-role-policy --role-name "$n" --policy-name "$n"
+  quiet aws iam delete-role --role-name "$n"
+  if aws --region "$REGION" s3api head-bucket --bucket "$n" > /dev/null 2>&1; then
+    say "deleting bucket $n and what is in it"
+    quiet aws --region "$REGION" s3 rb "s3://$n" --force
+  fi
+}
+
+cmd_boot_db() {
+  load
+  [[ -n ${AMI:-} && ${IMAGE:-} == db ]] || die "no db AMI yet: lab-aws ami db"
+  local t="${1:-c7g.large}" sn i ip id t0 serial="" res rc=0 gone k
+  local ids=() sers=() logs=() subnets nodes=""
+  read -ra subnets <<< "$SUBNETS"
+  db_infra
+  wait_native_ips
+  t0="$(python3 -c 'import time; print(f"{time.time():.3f}")')"
+  for i in 0 1 2; do
+    ip="${NATIVE_IPS[$i]}" sn="${subnets[$i]}"
+    # A new instance profile takes a few seconds to be usable.
+    for k in $(seq 12); do
+      id="$(txt ec2 run-instances --image-id "$AMI" --instance-type "$t" --subnet-id "$sn" --security-group-ids "$SG" --private-ip-address "$ip" \
+             --iam-instance-profile "Name=$DB_PROFILE" --metadata-options HttpTokens=required,HttpEndpoint=enabled \
+             --instance-initiated-shutdown-behavior terminate --tag-specifications "$(tags instance "$RUN-db$i-$t")" --query 'Instances[0].InstanceId' 2>/dev/null)" && break
+      id=""; sleep 5
+    done
+    [[ -n $id ]] || die "node $i: run-instances failed with the instance profile $DB_PROFILE"
+    ids+=("$id")
+    nodes+=" node$i=$ip:8091"
+    say "started db node $i: $t at $ip, arn:aws:ec2:$REGION:${ACCOUNT:-?}:instance/$id (S3 keys from $DB_PROFILE; ends itself 45 min after each boot)"
+  done
+  # shellcheck disable=SC2046
+  elb register-targets --target-group-arn "$DB_TG_ARN" --targets $(printf "Id=%s " "${ids[@]}") > /dev/null
+  for i in 0 1 2; do
+    logs+=("$S/results/db-cluster-node$i-${ids[$i]}.console")
+    native_serial "${ids[$i]}" "${logs[$i]}"
+    sers+=("$serial")
+  done
+  push client
+  local url="http://$DB_LB_DNS" out="$S/results/db-cluster-$t.check"
+  say "dbcheck up: the helper waits for the three nodes and the ALB, then checks the databases through it"
+  # shellcheck disable=SC2086
+  res="$(on client "python3 /opt/lab/aws/driver/dbcheck.py up $url$nodes state=/tmp/dbcheck.json wait=600 load=${LAB_DB_LOAD_S:-30}" 2>&1)" || rc=$?
+  echo "$res" >&2
+  echo "$res" > "$out"
+  gone="$(sed -n 's/^owner d0 node//p' <<< "$res")"
+  if [[ $rc == 0 && $gone =~ ^[012]$ ]]; then
+    # A power cut: the node holding d0 stopped at once.
+    ec2 stop-instances --force --instance-ids "${ids[$gone]}" > /dev/null
+    on client "python3 -c 'import json, time; p = \"/tmp/dbcheck.json\"; s = json.load(open(p)); s[\"stopped\"] = time.time(); json.dump(s, open(p, \"w\"))'"
+    say "stopped node $gone (${ids[$gone]}, d0's owner); dbcheck failover: the takeover, through the ALB"
+    # shellcheck disable=SC2086
+    res="$(on client "python3 /opt/lab/aws/driver/dbcheck.py failover $url$nodes gone=node$gone state=/tmp/dbcheck.json within=${LAB_DB_WITHIN_S:-60}" 2>&1)" || rc=$?
+    echo "$res" >&2
+    echo "$res" >> "$out"
+  else
+    rc=1
+  fi
+  ec2 terminate-instances --instance-ids "${ids[@]}" > /dev/null
+  say "terminated ${ids[*]}"
+  for i in 0 1 2; do
+    serial="${sers[$i]}"
+    native_end "${ids[$i]}" "${logs[$i]}"
+    [[ -s ${logs[$i]}.serial.timed ]] && boot_timeline "$t0" "${logs[$i]}.serial.timed" "" | tee "$S/results/db-cluster-node$i-${ids[$i]}.timeline" >&2
+    grep -aE '^(ok|FAIL)|core:|db:|egress:' "${logs[$i]}" | grep -v '^ok    process\|^ok    memory\|^ok    smp' | tail -25 >&2 || true
+  done
+  [[ $rc == 0 ]] && [[ $(grep -c '^ok    dbcheck: pass' "$out") == 2 ]] && say "pass: three db nodes on $t behind the ALB, and a takeover (see $out)" \
+    || { say "FAIL: the db cluster check (see $out and the consoles)"; return 1; }
+}
+
 
 serial_stamp() { # serial_stamp RAW TIMED: stdin to RAW as it comes, and to TIMED with the time each line came
   python3 -c '
@@ -1124,6 +1309,8 @@ case "$cmd" in
   ami) cmd_ami "$@" ;;
   boot-native) cmd_boot_native "$@" ;;
   boot-cluster) cmd_boot_cluster "$@" ;;
+  boot-db) cmd_boot_db "$@" ;;
+  db-infra) load; db_infra ;;  # boot-db's role, ALB and target group alone (local/moto-test.sh)
   native) cmd_native "$@" ;;
   down) cmd_down "$@" ;;
   sweep) cmd_sweep ;;

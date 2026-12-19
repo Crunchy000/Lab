@@ -110,7 +110,13 @@ images (`ec2:*` on the account is simplest for a lab account). Also
 Optional, for preflight only: `servicequotas:GetServiceQuota`,
 `budgets:ViewBudget`. The instances have no IAM role; the reaper's
 Lambda has one, `lab-reaper`, that may only describe, stop and terminate
-instances and write its own logs.
+instances and write its own logs. `boot-db` also makes, and `down`
+deletes: an S3 bucket (`RUN-db`), an IAM role and instance profile
+(`RUN-db`, S3 on that bucket alone, for the db nodes), and an internal ALB
+(`RUN-db`) with its target group (`RUN-tg`): `s3:*` on `lab-*` buckets,
+`iam:CreateRole`, `PutRolePolicy`, `CreateInstanceProfile`,
+`AddRoleToInstanceProfile`, `PassRole` and their deletes on `lab-*`, and
+`elasticloadbalancing:*`.
 
 ## The stages: one layer at a time
 
@@ -236,6 +242,47 @@ so the end of a short run (the core's own lines) can be missing. That
 first boot is the native step; the cluster runs on the core
 under KVM and on Linux until the gaps below close.
 
+## The database cluster (boot-db)
+
+The functions' databases (`SQLSHARD.md`) on three Graviton instances,
+behind one ALB, on S3 Standard in the run's region:
+
+```sh
+core/aws/lab-aws up --native         # the network and a helper
+core/aws/lab-aws ami db              # builds the db image here, the run's bucket in it; an AMI of it
+core/aws/lab-aws boot-db [TYPE]      # three nodes (default c7g.large), the ALB, the checks; then terminated
+core/aws/lab-aws down                # the bucket, role, ALB and target group go with the run
+```
+
+`ami db` is built on this machine, not taken from the nightly release: its
+stage (`images/db-stage.sh`) names the run's bucket, and S3's address
+(resolved now: a task looks up no names) with `host=s3.REGION.amazonaws.com`
+for TLS and signing. It needs the repository's Rust toolchain and
+graviton.sh's disk tools (gdisk, dosfstools, mtools, zstd), and copies the
+image to the helper, which writes it to a volume as for the other images.
+Each node runs the gateway on 8080 (two copies), the JavaScript runtime
+with the registry (`caller`, `plain` and `d0`..`d5`, each with its own
+database; `guest/linux/jsrt/test/db.js`), the egress task (a call to a
+function whose database another node holds is sent to that node's
+gateway) and the db task, its health port on 8091. Its S3 keys come from
+the instance role (`keys=imds`, IMDSv2); none are in the image.
+
+`boot-db` launches the three at 10.42.1.51, 10.42.2.51 and 10.42.3.51
+with the role, registers them in one target group (traffic on 8080, the
+health check `/health` on 8091 every 5 s) behind an internal ALB, and
+runs `driver/dbcheck.py up` on the helper through the ALB: every node
+healthy; each database made where its first request landed, held by
+exactly one node (`/db/NAME/health` on each); rows written and read back;
+calls from `caller` to each; then 30 s of writes from 8 threads
+(`LAB_DB_LOAD_S`), none failing, with their latency. Then it stops the node
+holding `d0` at once (`stop-instances --force`, a power cut) and runs
+`dbcheck.py failover`: a write to `d0` answered within 60 s
+(`LAB_DB_WITHIN_S`), every row acknowledged before read back, and every
+database held by one of the two left. Results: `results/db-cluster-TYPE.check`,
+and each node's console and timeline. `local/db-rehearse.sh` runs the same
+on three QEMU VMs with moto as S3 and a balancer of the ALB's shape (the
+takeover there: 16 s).
+
 ## Rehearse it without AWS
 
 ```sh
@@ -245,17 +292,20 @@ sudo core/aws/local/rehearse.sh all                  # every stage and scenario 
 sudo LAB_RAW=1 core/aws/local/rehearse.sh stage app  # the stores on raw block devices (loop devices)
 sudo LAB_BUNDLE=/path/core-kvm-x86_64 core/aws/local/rehearse.sh stage boot
 core/aws/local/moto-test.sh                          # lab-aws up, down and sweep against moto
+core/aws/local/db-rehearse.sh                        # boot-db's check on three QEMU VMs, moto as S3
 ```
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `lab-aws` | the controller, on the laptop: preflight, up, install, stage, scenario, test, down, sweep, ami, boot-native, boot-cluster |
+| `lab-aws` | the controller, on the laptop: preflight, up, install, stage, scenario, test, down, sweep, ami, boot-native, boot-cluster, boot-db |
 | `node/install.sh` | a node's install: data volume, apps, the core bundle, the agent as a service |
 | `node/labnode.py` | the node agent: start, signal and log services, cut and heal, delay, run a command, wipe |
 | `node/labapp.py` | the order app: SQLite and objects through its own node, SigV4 in the standard library |
 | `driver/lab.py` | the stages and the scenarios |
+| `driver/dbcheck.py` | the database cluster's check, through the balancer, and its takeover (lab-aws boot-db; local/db-rehearse.sh) |
+| `local/db-rehearse.sh` | the database cluster on three QEMU VMs, moto and a balancer of the ALB's shape |
 | `driver/nodecheck.py` | the native cluster's check (lab-aws boot-cluster; guest/nodes.sh) |
 | `driver/ec2ctl.py` | the native nodes' instances, for the driver: launch, power cut, start, cut, heal (lab-aws native) |
 | `local/qemuctl.py`, `local/native-rehearse.sh` | the same with QEMU VMs, and the driver against them |

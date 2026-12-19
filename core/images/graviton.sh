@@ -11,12 +11,19 @@
 #   OUT/test                  which test, and the deadline it runs under
 #
 #   images/graviton.sh [TEST] [OUT]     TEST: hello (default), threads, web,
-#                                       or crash and hang, which must end
-#                                       early (disk and node: to fix)
+#                                       db, or crash and hang, which must
+#                                       end early (disk and node: to fix)
 #
 # web: the probe's HTTP server (probe serve) on port 8080, running its own
 # TCP over the network card (ENA on an instance), its address from DHCP;
 # GET /quit ends the run. lab-aws boot-native talks to it from the helper.
+#
+# db: one node of the lab's database cluster (images/db-stage.sh): the
+# gateway on 8080, the registry's runtime, the egress and db tasks on S3
+# (DB_STORE, required, the db task's s3:// URL; its keys from the
+# instance's role). lab-aws boot-db launches three behind one ALB target
+# group. DEADLINE defaults to 2700 s here; NODE_IP=A.B.C.D/N fixes the
+# address (for QEMU) instead of DHCP.
 #
 # disk and node are to fix: they ran Linux programs (ROADMAP.md).
 #
@@ -54,7 +61,7 @@ test="${1:-hello}"
 out="${2:-$here/out/graviton}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
-deadline="${DEADLINE:-$([[ $test == node ]] && echo 2700 || echo 300)}"
+deadline="${DEADLINE:-$([[ $test == node || $test == db ]] && echo 2700 || echo 300)}"
 for t in sgdisk mkfs.vfat mcopy mmd; do
   command -v "$t" >/dev/null || { echo "graviton.sh: need $t (apt install gdisk dosfstools mtools)"; exit 1; }
 done
@@ -83,14 +90,19 @@ case "$test" in
     ;;
   web) cmd="net=8080 tcp=own probe serve 8080" ;;
   threads) cmd="probe threads" ;;
+  db) ;;
   disk|node)
     # They ran Linux programs (hello disk; objstore and sqlrep) on the
     # core's Linux layer, which is gone: to fix on the capability ABI.
     echo "graviton.sh: the $test image is to fix: it ran Linux programs (ROADMAP.md)"; exit 1 ;;
-  *) echo "graviton.sh: unknown test $test (hello, threads, web, crash, hang; disk and node are to fix)"; exit 1 ;;
+  *) echo "graviton.sh: unknown test $test (hello, threads, web, db, crash, hang; disk and node are to fix)"; exit 1 ;;
 esac
-cmd="$cmd restarts=0 deadline=$deadline${EXTRA_CMD:+ $EXTRA_CMD}"
-python3 "$here/mkstage.py" "$out/stage.img" "${tar[@]}" --proc "$cmd" "$prog"
+if [[ $test == db ]]; then
+  DEADLINE="$deadline" "$here/db-stage.sh" "$out/stage.img" ${NODE_IP:+"$NODE_IP"}
+else
+  cmd="$cmd restarts=0 deadline=$deadline${EXTRA_CMD:+ $EXTRA_CMD}"
+  python3 "$here/mkstage.py" "$out/stage.img" "${tar[@]}" --proc "$cmd" "$prog"
+fi
 (( $(stat -c %s "$out/stage.img") <= 0x2000000 )) || { echo "graviton.sh: stage.img is over the 32 MiB at 0x4600_0000"; exit 1; }
 
 (cd "$core/uefi" && CORE_ELF="$elf" STAGE_IMG="$out/stage.img" BOOT_LIMIT="${BOOT_LIMIT:-3}" \

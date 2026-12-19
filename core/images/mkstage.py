@@ -8,7 +8,10 @@ addresses, as the separate QEMU loader devices the guest test scripts use:
                zeros (an empty tar)
   0x46ff_0000  process k's command line at + k * 4 KiB, NUL-terminated
                (core.rs CMDLINE); zeros for the 16 - n unused
-  0x4700_0000  process k's ELF image at + k * 4 MiB (APP_IMAGE, _STRIDE)
+  0x4700_0000  process k's ELF image at + k * 4 MiB (APP_IMAGE, _STRIDE),
+               or, if its command line says slot=OFF+SIZE, at + OFF MiB in
+               SIZE MiB of its own (core.rs, slot=), as the guest scripts
+               place their programs
 
 The file ends with the last image.
 
@@ -19,6 +22,7 @@ ELF "-" leaves the process's image slot empty: its command line then says
 program fit, as the slots after the first few would not).
 """
 import argparse
+import re
 import sys
 
 STAGE_AT = 0x4600_0000
@@ -46,15 +50,28 @@ def build(procs, tar=b""):
     last = max((k for k, (_, elf) in enumerate(procs) if elf is not None), default=-1)
     if last < 0:
         raise ValueError("no process has an image")
-    for k, (_, elf) in enumerate(procs):
+    placed = []
+    for k, (cmd, elf) in enumerate(procs):
         if elf is None:
             continue
         if not elf.startswith(b"\x7fELF\x02"):
             raise ValueError(f"process {k}: not a 64-bit ELF file")
-        at = APP_IMAGE + k * STRIDE
-        room = (STRIDE if k < last else APP_END - at)
+        m = re.search(r"(?:^| )slot=(\d+)\+(\d+)(?: |$)", cmd)
+        if m:
+            at, room = APP_IMAGE + (int(m[1]) << 20), int(m[2]) << 20
+            if at + room > APP_END:
+                raise ValueError(f"process {k}: slot={m[1]}+{m[2]} runs past the {(APP_END - APP_IMAGE) >> 20} MiB image area")
+        else:
+            at = APP_IMAGE + k * STRIDE
+            room = (STRIDE if k < last else APP_END - at)
         if len(elf) > room:
             raise ValueError(f"process {k}: {len(elf)} bytes, over the {room} its slot holds")
+        placed.append((at, at + len(elf), k, elf))
+    placed.sort()
+    for (a0, a1, k0, _), (b0, _, k1, _) in zip(placed, placed[1:]):
+        if b0 < a1:
+            raise ValueError(f"processes {k0} and {k1}: their images overlap")
+    for at, _, _, elf in placed:
         out += bytes(at - STAGE_AT - len(out)) + elf
     return bytes(out)
 

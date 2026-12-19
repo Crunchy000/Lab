@@ -495,6 +495,8 @@ jobs:
         run: DB_MOTO=/tmp/moto/bin/moto_server guest/dbpeer.sh
       - name: Calls to a function whose database another node holds - two nodes on one bucket; the call goes to the node holding the callee's database, calls to functions without a database or whose database no one holds run where they were made (two nodes, two cores each)
         run: DB_MOTO=/tmp/moto/bin/moto_server guest/dbcalls.sh
+      - name: The database cluster as lab-aws boot-db runs it - three VMs at the AWS nodes' addresses with the db stage, moto as S3, a balancer of the ALB's shape; the checks through it, then the node holding d0 killed and its databases taken over (three nodes, two cores each)
+        run: DB_MOTO=/tmp/moto/bin/moto_server aws/local/db-rehearse.sh
 
   net:
     needs: changes

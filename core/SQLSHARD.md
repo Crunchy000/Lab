@@ -602,7 +602,12 @@ plus the chunks of the last two roots while retention catches up.
 5. [x] The batch API for Python (`lab_db`, the same shape as `env.DB`),
    end to end on QEMU: `guest/db.sh` runs every check for both languages.
 6. [ ] The AWS driver: one target group of every node, health checks on
-   8091 at `/health`.
+   8091 at `/health`. Built: the node image (`images/db-stage.sh`, the
+   Graviton `db` image), `lab-aws ami db` and `boot-db` (the run's bucket,
+   an instance role for its keys, an internal ALB), the check through the
+   ALB and a power cut of a database's node (`aws/driver/dbcheck.py`),
+   rehearsed on three QEMU VMs (`aws/local/db-rehearse.sh`: 1,409 rows
+   kept, the takeover 16 s after the node stopped). To run on AWS.
 7. [ ] Remove `sqlrep`'s node-to-node replication (TCP and gRPC
    transports, promotion, write-all, forwarding) and its CI job, keeping
    what moved: the restore drills' ideas.
