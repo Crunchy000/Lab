@@ -836,7 +836,7 @@ lease per database, the log, failover and routing.
   ```text
   net=8091 abi=cap db s3://BUCKET[/PREFIX]?endpoint=[https://]A.B.C.D[:PORT][&host=NAME][&region=R][&keys=imds]
       node=NAME [health=8091] [lease_ms=5000] [idle_s=300] [snap_every=1000] [max_mib=64] [max_gib=10] [steps_k=100000]
-      [peers=on|off] [addr=A.B.C.D:PORT]
+      [peers=on|off] [addr=A.B.C.D:PORT] [zone=ZONE] [standby=on|off]
       role=db tcp=own [region=MiB] listen=NAME out=A.B.C.D:PORT[,169.254.169.254:80][,subnet:8091] [env=/secrets/T/db.env]
   ```
 
@@ -863,7 +863,11 @@ lease per database, the log, failover and routing.
   node to take at once (a deploy). A lease whose owner's run is provably
   gone (another run answers at its address, or it names this node's own
   address) is taken at once; of the nodes waiting out a lease, one warms
-  the database up meanwhile (`SQLSHARD.md`, "Failover, end to end").
+  the database up meanwhile (`SQLSHARD.md`, "Failover, end to end"). With
+  `zone=` and `standby=on` (S3 Standard only), a node in another zone
+  stands by for each database, following its log, and takes it over by
+  itself when its owner stops (`SQLSHARD.md`, "A warm standby in another
+  zone").
 
   **Bigger than RAM** (`SQLSHARD.md`, "Databases bigger than RAM"). A
   database is a page table in the store: chunks of 64 pages by SHA-256,

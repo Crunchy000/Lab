@@ -27,8 +27,9 @@ struct Store {
     down: bool,
     /// The next put stores, then fails, and the store goes down.
     lose_answers: bool,
-    /// Gets of chunks so far.
+    /// Gets of chunks so far, and of anything.
     chunk_gets: u64,
+    gets: u64,
 }
 
 #[derive(Clone, Default)]
@@ -43,6 +44,7 @@ impl Env for Fake {
     }
     async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, String> {
         let mut s = self.0.borrow_mut();
+        s.gets += 1;
         if key.contains("/chunk/") {
             s.chunk_gets += 1;
         }
@@ -357,6 +359,34 @@ fn a_database_warmed_up_ahead_of_its_lease_catches_up_when_taken() {
     block_on(d.warm(&store)).unwrap();
     d.drop_warm();
     assert!(!d.is_warm());
+}
+
+/// A standby follows the owner: restored once, then each step reads only
+/// the records stored since; taking the database over it reads nothing more
+/// than the seal needs.
+#[test]
+fn a_standby_follows_its_owner_and_takes_over_with_nothing_to_read() {
+    let store = Fake::default();
+    let mut a = Shelf::new("app", cfg());
+    block_on(a.group(&store, 1, &[vec![q("CREATE TABLE t (x)")]], || true));
+    let mut s = Shelf::new("app", cfg());
+    assert!(block_on(s.follow(&store)).unwrap().is_some(), "the first step restores");
+    let at = s.warm_last().unwrap();
+    for i in 0..12 {
+        block_on(a.group(&store, 1, &[vec![st("INSERT INTO t VALUES (?)", vec![Value::Int(i)])]], || true));
+        block_on(a.snapshot_if_due(&store)).unwrap();
+        assert_eq!(block_on(s.follow(&store)).unwrap(), None);
+        assert_eq!(s.warm_last(), Some(at + i as u64 + 1), "a record behind at most");
+    }
+    // Nothing new: one read.
+    let gets = store.0.borrow().gets;
+    block_on(s.follow(&store)).unwrap();
+    assert_eq!(store.0.borrow().gets, gets + 1);
+    // A stops; S takes the database: nothing to catch up on.
+    let g = block_on(s.group(&store, 2, &[vec![q("SELECT count(*), sum(x) FROM t")]], || true));
+    assert_eq!(results(&g[0])[0].rows, vec![vec![Value::Int(12), Value::Int(66)]]);
+    let note = s.note().unwrap();
+    assert!(note.contains(", 0 records since"), "{note}");
 }
 
 #[test]

@@ -230,6 +230,30 @@ impl Log {
         Ok(())
     }
 
+    /// The records after the last this log has, read by their numbers (a
+    /// GET each, more at once while they keep coming, up to
+    /// `RESTORE_WINDOW`), until one is not there yet: a standby following
+    /// the owner (`crate::lease`, "A standby"). How many it read. Cheaper
+    /// than `catch_up`'s listing when there is usually nothing new.
+    pub async fn follow<E: Env>(&mut self, env: &E, out: &mut Restored) -> Result<usize, Error> {
+        let (mut n, mut window) = (0, 1);
+        loop {
+            let keys: Vec<String> = (0..window as u64).map(|i| log_key(&self.prefix, self.next + i)).collect();
+            let got = join_all(keys.iter().map(|k| env.get(k)).collect()).await;
+            for (key, g) in keys.iter().zip(got) {
+                match g.map_err(Error::Store)? {
+                    Some((b, _)) => {
+                        self.head = Self::take(out, &b, key, self.next, &self.head)?;
+                        self.next += 1;
+                        n += 1;
+                    }
+                    None => return Ok(n),
+                }
+            }
+            window = (window * 2).min(RESTORE_WINDOW);
+        }
+    }
+
     /// Seal the log under `epoch` at the next number, after any records
     /// another node takes meanwhile (their payloads added to `out`).
     pub async fn seal<E: Env>(&mut self, env: &E, epoch: u64, out: &mut Restored) -> Result<(), Error> {

@@ -3,8 +3,11 @@
 //! s3://BUCKET/db/NAME/lease -`):
 //!
 //! ```text
-//! owner=NODE epoch=E renewal=R lease_ms=D [addr=A.B.C.D:PORT]
+//! owner=NODE epoch=E renewal=R lease_ms=D [addr=A.B.C.D:PORT] [zone=ZONE]
 //! ```
+//!
+//! `zone` is the owner's availability zone, if it was given one: a node in
+//! another zone may stand by for the database (`Lease::standby`, below).
 //!
 //! A node takes a database's lease on the first request for it and gives
 //! it up once the database has been idle a while (`release`), so the
@@ -51,6 +54,12 @@
 //!   lease after the lease runs out before they may take it themselves.
 //!   The claim is never renewed: one put per takeover. A claim for an
 //!   older epoch is stale and replaced.
+//! * **A standby** (`db/NAME/standby`, the same body and rules: a lease of
+//!   its own, `Lease::standby`). Its holder, a node in another zone than
+//!   the owner's, follows the database's log and holds the warm-up claim
+//!   for each owner's epoch (`claim_now`), so when the owner stops it takes
+//!   the database first, warm, even if the owner's whole zone is gone. A
+//!   standby lease makes no warm-up claims of its own.
 //! * **A put whose outcome is not known** (a timeout, a dropped
 //!   connection) is tried again with the same body. If the body there is
 //!   then exactly the one this node tried, it stored, and the node counts
@@ -99,17 +108,20 @@ pub struct Body {
     pub lease_ms: u64,
     /// Where the owner takes other nodes' batches, if it does.
     pub addr: Option<String>,
+    /// The owner's availability zone, if it was given one.
+    pub zone: Option<String>,
 }
 
 impl Body {
     pub fn encode(&self) -> Vec<u8> {
         let addr = self.addr.as_ref().map_or(String::new(), |a| format!(" addr={a}"));
-        format!("owner={} epoch={} renewal={} lease_ms={}{addr}\n", self.owner, self.epoch, self.renewal, self.lease_ms).into_bytes()
+        let zone = self.zone.as_ref().map_or(String::new(), |z| format!(" zone={z}"));
+        format!("owner={} epoch={} renewal={} lease_ms={}{addr}{zone}\n", self.owner, self.epoch, self.renewal, self.lease_ms).into_bytes()
     }
 
     pub fn parse(b: &[u8]) -> Option<Body> {
         let s = core::str::from_utf8(b).ok()?.trim_end_matches('\n');
-        let (mut owner, mut epoch, mut renewal, mut lease_ms, mut addr) = (None, None, None, None, None);
+        let (mut owner, mut epoch, mut renewal, mut lease_ms, mut addr, mut zone) = (None, None, None, None, None, None);
         for w in s.split(' ') {
             match w.split_once('=')? {
                 ("owner", v) if !v.is_empty() => owner = Some(v.to_string()),
@@ -117,11 +129,17 @@ impl Body {
                 ("renewal", v) => renewal = v.parse().ok(),
                 ("lease_ms", v) => lease_ms = v.parse().ok(),
                 ("addr", v) if addr.is_none() && is_addr(v) => addr = Some(v.to_string()),
+                ("zone", v) if zone.is_none() && is_zone(v) => zone = Some(v.to_string()),
                 _ => return None,
             }
         }
-        Some(Body { owner: owner?, epoch: epoch?, renewal: renewal?, lease_ms: lease_ms?, addr })
+        Some(Body { owner: owner?, epoch: epoch?, renewal: renewal?, lease_ms: lease_ms?, addr, zone })
     }
+}
+
+/// A zone's name: 1 to 32 letters, digits and `-` (`use1-az4`, `eu-west-2a`).
+pub fn is_zone(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 32 && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
 /// `A.B.C.D:PORT`, four numbers to 255 and a port from 1, nothing else.
@@ -156,6 +174,8 @@ pub struct Owner {
     pub epoch: u64,
     /// Where it takes other nodes' batches, if its lease says.
     pub addr: Option<String>,
+    /// Its zone, if its lease says.
+    pub zone: Option<String>,
 }
 
 /// The lease object as this node last read it.
@@ -219,8 +239,13 @@ pub struct Lease {
     pub db: String,
     key: String,
     me: String,
-    /// Written into each of this node's lease bodies (`Body::addr`).
+    /// Written into each of this node's lease bodies (`Body::addr`, `zone`).
     addr: Option<String>,
+    zone: Option<String>,
+    /// A standby's lease (`Lease::standby`): no warm-up claims.
+    standby: bool,
+    /// Take it only from a live owner that stopped (`live_only`).
+    live_only: bool,
     cfg: Config,
     state: State,
     pending: Option<Pending>,
@@ -234,7 +259,42 @@ impl Lease {
     /// The lease on database `db`, as node `me` (a name no other node, and no
     /// earlier run of this one, uses).
     pub fn new(db: &str, me: &str, cfg: Config) -> Lease {
-        Lease { db: db.to_string(), key: Self::key_of(db), me: me.to_string(), addr: None, cfg, state: State::Unknown, pending: None, next: 0, claim: None }
+        Lease { db: db.to_string(), key: Self::key_of(db), me: me.to_string(), addr: None, zone: None, standby: false, live_only: false, cfg, state: State::Unknown, pending: None, next: 0, claim: None }
+    }
+
+    /// The standby's lease on database `db` (`db/NAME/standby`), as node `me`.
+    pub fn standby(db: &str, me: &str, cfg: Config) -> Lease {
+        Lease { key: format!("db/{db}/standby"), standby: true, ..Self::new(db, me, cfg) }
+    }
+
+    /// The same, saying in each body it writes that this node is in `zone`.
+    pub fn with_zone(mut self, zone: Option<String>) -> Lease {
+        self.zone = zone;
+        self
+    }
+
+    /// Wanted by a standby only: take it from an owner that stopped renewing
+    /// it, never one that gave it up (the database idle: the standby goes
+    /// too) or none at all.
+    pub fn live_only(&mut self, on: bool) {
+        self.live_only = on;
+    }
+
+    /// The lease as last read, if someone else's: its body.
+    pub fn seen(&self) -> Option<&Body> {
+        match &self.state {
+            State::Other(Seen { body: Some(b), .. }) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// A standby's claim: the warm-up claim for the lease as last read (the
+    /// owner's epoch), made now rather than once the owner misses a
+    /// renewal, so that this node goes first whenever the owner stops.
+    pub async fn claim_now<E: Env>(&mut self, env: &E) {
+        if let Some(epoch) = self.seen().map(|b| b.epoch) {
+            self.claim(env, epoch).await;
+        }
     }
 
     /// The same, saying in each lease body it writes that this node takes
@@ -301,7 +361,7 @@ impl Lease {
     /// not this view, keeps a deposed owner from accepting a commit.
     pub fn elsewhere(&self) -> Option<Owner> {
         match &self.state {
-            State::Other(seen @ Seen { since, read, body: Some(b), .. }) if read.saturating_sub(*since) < b.lease_ms && b.owner != self.me && !self.gone(seen) => Some(Owner { node: b.owner.clone(), epoch: b.epoch, addr: b.addr.clone() }),
+            State::Other(seen @ Seen { since, read, body: Some(b), .. }) if read.saturating_sub(*since) < b.lease_ms && b.owner != self.me && !self.gone(seen) => Some(Owner { node: b.owner.clone(), epoch: b.epoch, addr: b.addr.clone(), zone: b.zone.clone() }),
             _ => None,
         }
     }
@@ -379,7 +439,7 @@ impl Lease {
         self.next = now + self.cfg.renew_ms();
         match self.state.clone() {
             State::Owned { epoch, renewal, etag, .. } => {
-                let body = Body { owner: self.me.clone(), epoch, renewal: renewal + 1, lease_ms: self.cfg.lease_ms, addr: self.addr.clone() };
+                let body = Body { owner: self.me.clone(), epoch, renewal: renewal + 1, lease_ms: self.cfg.lease_ms, addr: self.addr.clone(), zone: self.zone.clone() };
                 self.put(env, body, Cond::Match(&etag)).await
             }
             _ => {
@@ -389,8 +449,11 @@ impl Lease {
                 }
                 let now = env.now_ms();
                 match self.state.clone() {
+                    State::Absent if self.live_only => Ok(()),
+                    State::Other(Seen { body: None, .. }) if self.live_only => Ok(()),
+                    State::Other(Seen { body: Some(b), .. }) if self.live_only && b.lease_ms == 0 => Ok(()),
                     State::Absent => {
-                        let body = Body { owner: self.me.clone(), epoch: 1, renewal: 0, lease_ms: self.cfg.lease_ms, addr: self.addr.clone() };
+                        let body = Body { owner: self.me.clone(), epoch: 1, renewal: 0, lease_ms: self.cfg.lease_ms, addr: self.addr.clone(), zone: self.zone.clone() };
                         self.put(env, body, Cond::Absent).await
                     }
                     State::Other(seen) => {
@@ -405,7 +468,8 @@ impl Lease {
                             // renewal: then claim the warm-up, not before
                             // (a live owner's lease, read once, wants none).
                             let missed = lease_ms / 3 + lease_ms / 8;
-                            if age >= missed {
+                            if self.standby {
+                            } else if age >= missed {
                                 self.claim(env, epoch).await;
                             } else {
                                 self.next = self.next.min(seen.since + missed);
@@ -421,7 +485,7 @@ impl Lease {
                             self.next = self.next.min(seen.since + wait);
                             return Ok(());
                         }
-                        let body = Body { owner: self.me.clone(), epoch: epoch + 1, renewal: 0, lease_ms: self.cfg.lease_ms, addr: self.addr.clone() };
+                        let body = Body { owner: self.me.clone(), epoch: epoch + 1, renewal: 0, lease_ms: self.cfg.lease_ms, addr: self.addr.clone(), zone: self.zone.clone() };
                         self.put(env, body, Cond::Match(&seen.etag)).await
                     }
                     _ => Ok(()),
@@ -436,7 +500,7 @@ impl Lease {
     pub async fn release<E: Env>(&mut self, env: &E) -> Result<(), String> {
         if let State::Owned { epoch, renewal, etag, .. } = self.state.clone() {
             self.state = State::Unknown;
-            let body = Body { owner: self.me.clone(), epoch, renewal: renewal + 1, lease_ms: 0, addr: self.addr.clone() };
+            let body = Body { owner: self.me.clone(), epoch, renewal: renewal + 1, lease_ms: 0, addr: self.addr.clone(), zone: self.zone.clone() };
             match env.put(&self.key, &body.encode(), Cond::Match(&etag)).await {
                 Ok(_) | Err(PutErr::Conflict) => {}
                 Err(PutErr::Other(e)) => return Err(e),
