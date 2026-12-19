@@ -139,6 +139,16 @@ impl Log {
     /// Restore the database stored under `prefix` (`db/NAME/`) and seal its
     /// log under `epoch`.
     pub async fn open<E: Env>(env: &E, prefix: &str, epoch: u64, cfg: Config) -> Result<(Log, Restored), Error> {
+        let (mut log, mut out) = Self::restore(env, prefix, cfg).await?;
+        log.seal(env, epoch, &mut out).await?;
+        Ok((log, out))
+    }
+
+    /// Restore the database stored under `prefix`, and seal nothing: a
+    /// node warming up to take its lease (`crate::lease`, "One node warms
+    /// up") reads it while the owner may still be writing. Before it
+    /// serves, `catch_up` reads what was added since, and `seal` seals it.
+    pub async fn restore<E: Env>(env: &E, prefix: &str, cfg: Config) -> Result<(Log, Restored), Error> {
         let mut out = Restored::default();
         let mut head = [0u8; 32];
         // The newest snapshot that checks out.
@@ -192,20 +202,52 @@ impl Log {
                 head = Self::take(&mut out, &b, key, seq, &head)?;
             }
         }
-        let mut log = Log { prefix: String::from(prefix), epoch, next, head, cfg };
-        // The seal.
+        Ok((Log { prefix: String::from(prefix), epoch: 0, next, head, cfg }, out))
+    }
+
+    /// The records stored after the last one this log has, each checked
+    /// against the one before, their payloads added to `out`.
+    pub async fn catch_up<E: Env>(&mut self, env: &E, out: &mut Restored) -> Result<(), Error> {
+        let after = log_key(&self.prefix, self.next - 1);
+        let keys = env.list(&format!("{}log/", self.prefix), Some(&after)).await.map_err(Error::Store)?;
+        let mut todo: Vec<(u64, &String)> = Vec::new();
+        for key in &keys {
+            match key_seq(key) {
+                Some(s) if s == self.next + todo.len() as u64 => todo.push((s, key)),
+                Some(s) if s < self.next => continue,
+                Some(_) => return Err(Error::Broken(format!("{}: missing (the next is {key})", log_key(&self.prefix, self.next + todo.len() as u64)))),
+                None => continue,
+            }
+        }
+        for chunk in todo.chunks(RESTORE_WINDOW) {
+            let got = join_all(chunk.iter().map(|&(_, key)| env.get(key)).collect()).await;
+            for (&(seq, key), g) in chunk.iter().zip(got) {
+                let b = g.map_err(Error::Store)?.ok_or_else(|| Error::Broken(format!("{key}: listed, then gone")))?.0;
+                self.head = Self::take(out, &b, key, seq, &self.head)?;
+                self.next = seq + 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Seal the log under `epoch` at the next number, after any records
+    /// another node takes meanwhile (their payloads added to `out`).
+    pub async fn seal<E: Env>(&mut self, env: &E, epoch: u64, out: &mut Restored) -> Result<(), Error> {
+        let (prefix, cfg) = (self.prefix.clone(), self.cfg);
+        let log = self;
+        log.epoch = epoch;
         for _ in 0..cfg.seal_tries {
             let rec = Record { kind: Kind::Start, epoch, seq: log.next, prev: log.head, payload: Vec::new() };
             let b = rec.encode();
-            let key = log_key(prefix, log.next);
+            let key = log_key(&prefix, log.next);
             match Self::put_once(env, &key, &b, cfg.put_deadline_ms).await {
                 Ok(()) => {
                     log.head = sha256(&[&b]);
                     log.next += 1;
-                    return Ok((log, out));
+                    return Ok(());
                 }
                 Err(Taken(other)) => {
-                    log.head = Self::take(&mut out, &other, &key, log.next, &log.head)?;
+                    log.head = Self::take(out, &other, &key, log.next, &log.head)?;
                     log.next += 1;
                 }
                 Err(NotKnown(e)) => return Err(Error::Store(e)),

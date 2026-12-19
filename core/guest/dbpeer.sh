@@ -21,8 +21,16 @@
 # forged link to B's port (the right hello, a frame under another key) is
 # dropped, and B goes on answering A. Then B stops: A takes the databases
 # once B's leases run out, restores each database, and has every row,
-# those written through it included. C, booted last, sends its batches to
-# A, the new owner, which it finds in the new leases.
+# those written through it included; it warmed each up while it waited
+# (its claim, db/NAME/next), so the restore when it takes the lease reads
+# only what came since. C, booted last, sends its batches to A, the new
+# owner, which it finds in the new leases. Then A restarts (a new run at
+# the same address): C's next batch for alpha finds the new run answering
+# at A's address, so A's old run is gone and C takes alpha at once, not a
+# lease later; the new A takes beta at once too (its lease names A's own
+# address and an earlier run). Last, C is drained (POST /drain, with a
+# token under the cluster's key; a wrong one is refused): it gives alpha
+# up, and A takes it at once.
 set -euo pipefail
 cd "$(dirname "$0")"
 moto="${DB_MOTO:-${OBJECTS_MOTO:-$(command -v moto_server || echo /tmp/moto/bin/moto_server)}}"
@@ -192,6 +200,15 @@ def lease_reads():
     with open(f"{tmp}/moto.log", "rb") as f:
         return len(re.findall(rb'"(?:\x1b\[[0-9;]*m)?GET /lab/sql/db/[^/ ]+/lease', f.read()))
 
+def get(key):
+    c = http.client.HTTPConnection("127.0.0.1", s3port, timeout=30)
+    c.request("GET", f"/lab/{key}", headers={"Authorization": "AWS4-HMAC-SHA256 Credential=dbkey/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=0"})
+    r = c.getresponse()
+    return r.read() if r.status == 200 else None
+
+def run_of(node):
+    return re.search(r"db: node (node[a-z]-[0-9a-f]{8}): a lease", serial(node))[1]
+
 def in_memory(node, db):
     return re.search(rf"^db {db}: in memory", health(node, "/status")[1], re.M) is not None
 
@@ -277,10 +294,16 @@ elif phase == "ab":
     need(n["ok"] and n["n"] == 25, "alpha's rows: 25", n)
 
 elif phase == "a":
-    # B is gone. A takes each database once B's lease on it runs out.
+    # B is gone. A takes each database once B's lease on it runs out:
+    # warmed up meanwhile, it reads only what came since.
     t1 = time.time()
     r = call("a", "alpha", "/count")
-    need(r["ok"] and r["n"] == 25, f"A took alpha's lease over and restored it: every row, those written through A too ({time.time() - t1:.1f} s)", r)
+    took = time.time() - t1
+    need(r["ok"] and r["n"] == 25 and took < 7, f"A took alpha's lease over and restored it: every row, those written through A too ({took:.1f} s; the lease is 3 s)", r)
+    out = serial("a")
+    need(re.search(r"db: alpha: warmed up ahead of its lease: ", out) and re.search(r"db: alpha: restored under epoch \d+: warmed up \d+ ms before", out), "A warmed alpha up while B's lease ran out, and used it", out[-3000:])
+    claim = (get("sql/db/alpha/next") or b"").decode()
+    need(re.fullmatch(r"node=nodea-[0-9a-f]{8} epoch=\d+\n", claim), f"its warm-up claim in the store: {claim.strip()}", claim)
     need(call("a", "alpha", "/get", k="w")["v"] == "written through A" and call("a", "beta", "/get", k="b")["v"] == "beta on B", "the rows as written")
     need(in_memory("a", "alpha"), "A holds alpha now")
     st, b = health("a", "/db/alpha/health")
@@ -295,6 +318,43 @@ elif phase == "ac":
     need(call("a", "alpha", "/get", k="c")["v"] == "written through C", "and run on A")
     need(re.search(r"db: alpha: batches go to nodea-[0-9a-f]{8} at 10\.0\.2\.2:\d+, which holds it", serial("c")), "C sent them to A, from A's lease")
     need(not in_memory("c", "alpha"), "C holds no database")
+
+elif phase == "a2":
+    # A restarted: a new run at the same address.
+    up("a")
+    t1 = time.time()
+    r = call("c", "alpha", "/get", k="c")
+    took = time.time() - t1
+    need(r["v"] == "written through C" and took < 2.5, f"C: alpha taken at once, its owner's run gone ({took:.2f} s; the lease is 3 s)", r)
+    need(re.search(r"db: alpha: nodea-[0-9a-f]{8} answers at 10\.0\.2\.2:\d+, not nodea-[0-9a-f]{8}, which holds its lease: nodea-[0-9a-f]{8} is gone", serial("c")), "C says why", serial("c")[-2000:])
+    need(in_memory("c", "alpha"), "C holds alpha")
+    t1 = time.time()
+    r = call("a", "beta", "/get", k="b")
+    took = time.time() - t1
+    need(r["v"] == "beta on B" and took < 2.5, f"the new A takes beta at once: its lease names A's own address, and an earlier run ({took:.2f} s)", r)
+
+elif phase == "drain":
+    key = bytes.fromhex(get("sql/peer/key").decode().strip())
+    import hmac, hashlib
+    me = run_of("c")
+    def drain(tok):
+        c = http.client.HTTPConnection("127.0.0.1", hp["c"], timeout=30)
+        c.request("POST", "/drain", headers={"X-Lab-Drain": tok, "Content-Length": "0"})
+        r = c.getresponse()
+        return r.status, r.read().decode()
+    st, b = drain(hmac.new(key, f"lab-drain/1 {me}x".encode(), hashlib.sha256).hexdigest())
+    need(st == 403 and in_memory("c", "alpha"), "a drain with another run's token: refused, nothing given up", (st, b))
+    st, b = drain(hmac.new(key, f"lab-drain/1 {me}".encode(), hashlib.sha256).hexdigest())
+    need(st == 200 and b.startswith("drained: every database given up"), f"C drained: {b.strip()}", (st, b))
+    need(health("c", "/health")[0] == 503, "C's health check: 503 from then on")
+    need(re.search(r"db: alpha: drained: its lease given up", serial("c")), "C gave alpha up")
+    t1 = time.time()
+    r = call("a", "alpha", "/get", k="c")
+    took = time.time() - t1
+    need(r["v"] == "written through C" and took < 2, f"A takes alpha at once ({took:.2f} s)", r)
+    need(in_memory("a", "alpha") and not in_memory("c", "alpha"), "A holds alpha, C nothing")
+    r = call("c", "alpha", "/get", k="c")
+    need(r["v"] == "written through C", "C's runs still reach alpha, on A", r)
 PY
 
 start b
@@ -305,6 +365,10 @@ stop b
 check a
 start c
 check ac
+stop a
+start a
+check a2
+check drain
 for n in a c; do stop $n; done
 for n in a b c; do
   grep -aq "abi=cap: a system call outside" "$tmp/node$n.log" && fail "node $n: a sandboxed task made a call outside the capability ABI"

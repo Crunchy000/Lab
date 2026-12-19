@@ -835,7 +835,7 @@ lease per database, the log, failover and routing.
 
   ```text
   net=8091 abi=cap db s3://BUCKET[/PREFIX]?endpoint=[https://]A.B.C.D[:PORT][&host=NAME][&region=R][&keys=imds]
-      node=NAME [health=8091] [lease_ms=10000] [idle_s=300] [snap_every=1000] [max_mib=64] [max_gib=10] [steps_k=100000]
+      node=NAME [health=8091] [lease_ms=5000] [idle_s=300] [snap_every=1000] [max_mib=64] [max_gib=10] [steps_k=100000]
       [peers=on|off] [addr=A.B.C.D:PORT]
       role=db tcp=own [region=MiB] listen=NAME out=A.B.C.D:PORT[,169.254.169.254:80][,subnet:8091] [env=/secrets/T/db.env]
   ```
@@ -857,8 +857,13 @@ lease per database, the log, failover and routing.
   next request, on any node, takes it at once and restores the database.
   It logs how long after the request it took the lease and how long the
   restore took. Its health port answers `GET /health` (200 while it runs,
-  for the balancer), `GET /db/NAME/health` (200 only while it serves NAME)
-  and `GET /status`.
+  for the balancer; 503 once drained), `GET /db/NAME/health` (200 only
+  while it serves NAME), `GET /status`, and `POST /drain` with a token
+  under the cluster's key, which gives every database up for the next
+  node to take at once (a deploy). A lease whose owner's run is provably
+  gone (another run answers at its address, or it names this node's own
+  address) is taken at once; of the nodes waiting out a lease, one warms
+  the database up meanwhile (`SQLSHARD.md`, "Failover, end to end").
 
   **Bigger than RAM** (`SQLSHARD.md`, "Databases bigger than RAM"). A
   database is a page table in the store: chunks of 64 pages by SHA-256,

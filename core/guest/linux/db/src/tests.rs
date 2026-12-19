@@ -318,6 +318,47 @@ fn an_old_owner_is_refused_and_drops_what_it_held() {
     assert_eq!(results(&g[0])[0].rows, vec![vec![Value::Text("1,2".into())]]);
 }
 
+/// A node warming up to take a database restores it while the owner still
+/// writes, and writes nothing; when it takes the lease it reads only what
+/// came since, seals, and holds every commit. The old owner's next commit
+/// is refused.
+#[test]
+fn a_database_warmed_up_ahead_of_its_lease_catches_up_when_taken() {
+    let store = Fake::default();
+    let mut a = Shelf::new("app", cfg());
+    block_on(a.group(&store, 1, &[vec![q("CREATE TABLE t (x)"), q("INSERT INTO t VALUES (1)")]], || true));
+    let mut b = Shelf::new("app", cfg());
+    let n = store.0.borrow().objects.len();
+    let line = block_on(b.warm(&store)).unwrap().unwrap();
+    assert!(line.starts_with("warmed up ahead of its lease: no snapshot, 1 records after it"), "{line}");
+    assert!(b.is_warm() && !b.is_open());
+    assert_eq!(store.0.borrow().objects.len(), n, "warming writes nothing");
+    assert_eq!(block_on(b.warm(&store)).unwrap(), None, "once");
+    // A goes on writing, past a snapshot.
+    for i in 2..9 {
+        block_on(a.group(&store, 1, &[vec![st("INSERT INTO t VALUES (?)", vec![Value::Int(i)])]], || true));
+        block_on(a.snapshot_if_due(&store)).unwrap();
+    }
+    // B takes the lease (epoch 2): what came since, then its seal.
+    let g = block_on(b.group(&store, 2, &[vec![q("SELECT count(*), sum(x) FROM t")]], || true));
+    assert_eq!(results(&g[0])[0].rows, vec![vec![Value::Int(8), Value::Int(36)]]);
+    let note = b.note().unwrap();
+    assert!(note.contains("warmed up") && note.contains("7 records since"), "{note}");
+    assert!(!b.is_warm() && b.is_open());
+    let g = block_on(a.group(&store, 1, &[vec![q("INSERT INTO t VALUES (99)")]], || true));
+    assert!(matches!(g[0], Answer::Retry(_)), "{g:?}");
+    block_on(b.group(&store, 2, &[vec![q("INSERT INTO t VALUES (100)")]], || true));
+    // A restore from the store agrees.
+    let mut c = Shelf::new("app", cfg());
+    let g = block_on(c.group(&store, 3, &[vec![q("SELECT count(*), sum(x) FROM t")]], || true));
+    assert_eq!(results(&g[0])[0].rows, vec![vec![Value::Int(9), Value::Int(136)]]);
+    // A warm-up let go is not used.
+    let mut d = Shelf::new("app", cfg());
+    block_on(d.warm(&store)).unwrap();
+    d.drop_warm();
+    assert!(!d.is_warm());
+}
+
 #[test]
 fn a_node_that_gets_its_shard_back_keeps_what_it_holds_if_no_one_wrote() {
     let store = Fake::default();

@@ -29,10 +29,14 @@
 //! ```text
 //! request   TENANT NAME\n BATCH
 //! answer    KIND HTTP_ANSWER        (KIND: b'A' an answer to pass on, b'R' retry)
+//!           N NODE\n HTTP_ANSWER    (not served here, by run NODE)
 //! ```
 //!
 //! `R` (retry) is certainly not applied: the owner did not serve the
 //! database when the batch came, so the node may look again for where it is.
+//! `N` is the same, and names the run that answered: if the lease names
+//! another run at this address, that run is gone (`dbshard::lease`,
+//! "Sooner, when the owner is provably gone").
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -68,6 +72,23 @@ impl Key {
     pub fn hex(&self) -> String {
         hex(&self.0)
     }
+}
+
+/// What a drain request (`POST /drain` on the health port) carries for run
+/// `node`: `X-Lab-Drain: HEX`, HMAC-SHA256 of `lab-drain/1 NODE` under the
+/// cluster's key. Whoever lacks the key cannot make a node give its
+/// databases up, and a token drains only the run it names.
+pub fn drain_token(key: &Key, node: &str) -> String {
+    let k = hmac::Key::new(hmac::HMAC_SHA256, &key.0);
+    hex(hmac::sign(&k, alloc::format!("lab-drain/1 {node}").as_bytes()).as_ref())
+}
+
+/// Whether `tag` (hex) is run `node`'s drain token under `key`, compared in
+/// constant time.
+pub fn drain_ok(key: &Key, node: &str, tag: &[u8]) -> bool {
+    let Some(t) = unhex32(tag) else { return false };
+    let k = hmac::Key::new(hmac::HMAC_SHA256, &key.0);
+    hmac::verify(&k, alloc::format!("lab-drain/1 {node}").as_bytes(), &t).is_ok()
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -261,6 +282,9 @@ pub enum Reply {
     /// Certainly not applied: the owner did not serve the database. The run
     /// gets these bytes if the node gives up.
     Retry(Vec<u8>),
+    /// The same, from a db task that does not serve the database at all: the
+    /// run that answered (its name in leases).
+    NotHere(String, Vec<u8>),
 }
 
 impl Reply {
@@ -268,6 +292,11 @@ impl Reply {
         let (k, b) = match self {
             Reply::Answer(b) => (b'A', b),
             Reply::Retry(b) => (b'R', b),
+            Reply::NotHere(node, b) => {
+                let mut v = alloc::format!("N{node}\n").into_bytes();
+                v.extend_from_slice(b);
+                return v;
+            }
         };
         let mut v = Vec::with_capacity(1 + b.len());
         v.push(k);
@@ -277,6 +306,12 @@ impl Reply {
 
     pub fn decode(b: &[u8]) -> Option<Reply> {
         let (&k, rest) = b.split_first()?;
+        if k == b'N' {
+            let end = rest.iter().take(130).position(|&c| c == b'\n')?;
+            let node = core::str::from_utf8(&rest[..end]).ok().filter(|n| word_ok(n))?.to_string();
+            let http = &rest[end + 1..];
+            return http.starts_with(b"HTTP/1.1 ").then(|| Reply::NotHere(node, http.to_vec()));
+        }
         if !rest.starts_with(b"HTTP/1.1 ") {
             return None;
         }
@@ -400,6 +435,17 @@ mod tests {
         }
         let a = Reply::Answer(b"HTTP/1.1 200 OK\r\n\r\n".to_vec());
         assert_eq!(Reply::decode(&a.encode()), Some(a));
+        let n = Reply::NotHere("node2-0a1b2c3d".into(), b"HTTP/1.1 503 Service Unavailable\r\n\r\n".to_vec());
+        assert_eq!(Reply::decode(&n.encode()), Some(n));
+        assert_eq!(Reply::decode(b"Nnode2\nnot http"), None);
+        assert_eq!(Reply::decode(b"Nno newline HTTP/1.1 503"), None);
+        assert_eq!(Reply::decode(b"Nnode two\nHTTP/1.1 503 x"), None, "a run's name is one word");
+        let (k, other) = (Key([7; 32]), Key([8; 32]));
+        let tok = drain_token(&k, "node1-00ff");
+        assert!(drain_ok(&k, "node1-00ff", tok.as_bytes()));
+        assert!(!drain_ok(&other, "node1-00ff", tok.as_bytes()), "another key");
+        assert!(!drain_ok(&k, "node1-00fe", tok.as_bytes()), "another run");
+        assert!(!drain_ok(&k, "node1-00ff", &tok.as_bytes()[1..]), "cut short");
         let t = Reply::Retry(b"HTTP/1.1 503 Service Unavailable\r\n\r\n".to_vec());
         assert_eq!(Reply::decode(&t.encode()), Some(t));
         assert_eq!(Reply::decode(b"XHTTP/1.1 200 OK"), None);

@@ -32,6 +32,25 @@
 //!   epoch one higher, again only if that version is still there. With no
 //!   lease object at all, the first node that wants it writes one,
 //!   epoch 1, only if there is still none (`If-None-Match: *`).
+//! * **Sooner, when the owner is provably gone.** The wait is skipped when
+//!   this node knows the process that wrote the lease no longer runs: the
+//!   lease names this node's own address (`addr`) but another node, so it
+//!   was an earlier run on this machine (`owner=` has a random suffix per
+//!   run, and one db task listens at an address); or another node's db
+//!   task, not the owner, answered at the owner's address (`owner_gone`,
+//!   from the db task). A silent owner is not gone: it may be cut off and
+//!   still serving, so it gets the whole lease. Either way the log's seal,
+//!   not this, keeps a deposed owner from committing.
+//! * **One node warms up** (`db/NAME/next`, `node=NODE epoch=E`). A node
+//!   that must wait for a lease to run out, once it has seen the owner
+//!   miss a renewal (the same version for a third of a lease and an
+//!   eighth), writes this claim, only
+//!   if there is none for epoch E or later (`If-None-Match`, or `If-Match`
+//!   on a stale one): the one that wins restores the database into its
+//!   memory while it waits (`warming`), and the others give it one more
+//!   lease after the lease runs out before they may take it themselves.
+//!   The claim is never renewed: one put per takeover. A claim for an
+//!   older epoch is stale and replaced.
 //! * **A put whose outcome is not known** (a timeout, a dropped
 //!   connection) is tried again with the same body. If the body there is
 //!   then exactly the one this node tried, it stored, and the node counts
@@ -50,13 +69,13 @@ use crate::{Cond, Env, PutErr};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// How long a lease lasts without a renewal (10 s by default).
+    /// How long a lease lasts without a renewal (5 s by default).
     pub lease_ms: u64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { lease_ms: 10_000 }
+        Config { lease_ms: 5_000 }
     }
 }
 
@@ -149,6 +168,30 @@ pub struct Seen {
     pub read: u64,
     /// `None` if it does not parse (then it counts as lasting a default lease).
     pub body: Option<Body>,
+    /// This version's owner is known not to run any more (`owner_gone`).
+    pub gone: bool,
+}
+
+/// The warm-up claim, `db/NAME/next`: the node that restores the database
+/// while a takeover waits, for the lease of epoch `epoch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub node: String,
+    pub epoch: u64,
+}
+
+impl Claim {
+    pub fn encode(&self) -> Vec<u8> {
+        format!("node={} epoch={}\n", self.node, self.epoch).into_bytes()
+    }
+
+    pub fn parse(b: &[u8]) -> Option<Claim> {
+        let s = core::str::from_utf8(b).ok()?.trim_end_matches('\n');
+        let (n, e) = s.split_once(' ')?;
+        let node = n.strip_prefix("node=").filter(|v| !v.is_empty())?.to_string();
+        let epoch = e.strip_prefix("epoch=")?.parse().ok()?;
+        Some(Claim { node, epoch })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -183,13 +226,15 @@ pub struct Lease {
     pending: Option<Pending>,
     /// When `step` has something to do next.
     next: u64,
+    /// The warm-up claim as this node last found it, if it looked.
+    claim: Option<Claim>,
 }
 
 impl Lease {
     /// The lease on database `db`, as node `me` (a name no other node, and no
     /// earlier run of this one, uses).
     pub fn new(db: &str, me: &str, cfg: Config) -> Lease {
-        Lease { db: db.to_string(), key: Self::key_of(db), me: me.to_string(), addr: None, cfg, state: State::Unknown, pending: None, next: 0 }
+        Lease { db: db.to_string(), key: Self::key_of(db), me: me.to_string(), addr: None, cfg, state: State::Unknown, pending: None, next: 0, claim: None }
     }
 
     /// The same, saying in each lease body it writes that this node takes
@@ -201,6 +246,40 @@ impl Lease {
 
     pub fn key_of(db: &str) -> String {
         format!("db/{db}/lease")
+    }
+
+    /// The warm-up claim's key.
+    pub fn claim_key_of(db: &str) -> String {
+        format!("db/{db}/next")
+    }
+
+    /// The db task at the address in the lease answered, and is not `node`'s
+    /// run: if the lease as last read names `node`, that run is gone, and the
+    /// lease may be taken without waiting it out.
+    pub fn owner_gone(&mut self, node: &str) {
+        if let State::Other(seen) = &mut self.state {
+            if seen.body.as_ref().is_some_and(|b| b.owner == node && node != self.me) {
+                seen.gone = true;
+                self.next = 0;
+            }
+        }
+    }
+
+    /// Whether this node holds the warm-up claim for the lease it waits on:
+    /// it should restore the database now, to serve it the moment it takes
+    /// the lease.
+    pub fn warming(&self) -> bool {
+        match (&self.state, &self.claim) {
+            (State::Other(Seen { body: Some(b), .. }), Some(c)) => c.node == self.me && c.epoch == b.epoch,
+            _ => false,
+        }
+    }
+
+    /// Whether the lease as last read was written by a run that no longer
+    /// runs: told so (`owner_gone`), or it names this node's own address
+    /// but not this node.
+    fn gone(&self, seen: &Seen) -> bool {
+        seen.gone || seen.body.as_ref().is_some_and(|b| b.owner != self.me && self.addr.is_some() && b.addr == self.addr)
     }
 
     /// The epoch this node serves the database under, while it may.
@@ -222,7 +301,7 @@ impl Lease {
     /// not this view, keeps a deposed owner from accepting a commit.
     pub fn elsewhere(&self) -> Option<Owner> {
         match &self.state {
-            State::Other(Seen { since, read, body: Some(b), .. }) if read.saturating_sub(*since) < b.lease_ms && b.owner != self.me => Some(Owner { node: b.owner.clone(), epoch: b.epoch, addr: b.addr.clone() }),
+            State::Other(seen @ Seen { since, read, body: Some(b), .. }) if read.saturating_sub(*since) < b.lease_ms && b.owner != self.me && !self.gone(seen) => Some(Owner { node: b.owner.clone(), epoch: b.epoch, addr: b.addr.clone() }),
             _ => None,
         }
     }
@@ -271,7 +350,11 @@ impl Lease {
             State::Other(seen) => {
                 let age = now.saturating_sub(seen.since);
                 match &seen.body {
-                    Some(b) => format!("db {s}: owner {} epoch {} renewal {}, unchanged for {age} ms of {}", b.owner, b.epoch, b.renewal, b.lease_ms),
+                    Some(b) => {
+                        let gone = if self.gone(seen) { ", its run gone" } else { "" };
+                        let warm = if self.warming() { "; this node warms up to take it" } else { "" };
+                        format!("db {s}: owner {} epoch {} renewal {}, unchanged for {age} ms of {}{gone}{warm}", b.owner, b.epoch, b.renewal, b.lease_ms)
+                    }
                     None => format!("db {s}: an unreadable lease, unchanged for {age} ms"),
                 }
             }
@@ -315,9 +398,27 @@ impl Lease {
                             Some(b) => (b.epoch, b.lease_ms),
                             None => (0, self.cfg.lease_ms),
                         };
-                        if now.saturating_sub(seen.since) < lease_ms {
+                        let mut wait = if self.gone(&seen) { 0 } else { lease_ms };
+                        let age = now.saturating_sub(seen.since);
+                        if wait > 0 && age < wait && seen.body.is_some() {
+                            // The owner looks gone once it has missed a
+                            // renewal: then claim the warm-up, not before
+                            // (a live owner's lease, read once, wants none).
+                            let missed = lease_ms / 3 + lease_ms / 8;
+                            if age >= missed {
+                                self.claim(env, epoch).await;
+                            } else {
+                                self.next = self.next.min(seen.since + missed);
+                            }
+                        }
+                        // Another node warms up for it: it goes first, for a
+                        // lease (not if the owner is gone: no wait to warm in).
+                        if wait > 0 && self.claim.as_ref().is_some_and(|c| c.epoch == epoch && c.node != self.me) {
+                            wait += self.cfg.lease_ms;
+                        }
+                        if now.saturating_sub(seen.since) < wait {
                             // Look again once it may have run out.
-                            self.next = self.next.min(seen.since + lease_ms);
+                            self.next = self.next.min(seen.since + wait);
                             return Ok(());
                         }
                         let body = Body { owner: self.me.clone(), epoch: epoch + 1, renewal: 0, lease_ms: self.cfg.lease_ms, addr: self.addr.clone() };
@@ -344,6 +445,33 @@ impl Lease {
         Ok(())
     }
 
+    /// Find, or make, the warm-up claim for the lease of `epoch`, once a
+    /// takeover. An error leaves it unknown: no node warms, or this one
+    /// asks again at its next step.
+    async fn claim<E: Env>(&mut self, env: &E, epoch: u64) {
+        if self.claim.as_ref().is_some_and(|c| c.epoch >= epoch) {
+            return;
+        }
+        let key = Self::claim_key_of(&self.db);
+        let mine = Claim { node: self.me.clone(), epoch };
+        let found = match env.put(&key, &mine.encode(), Cond::Absent).await {
+            Ok(_) => Some(mine.clone()),
+            Err(PutErr::Conflict) => match env.get(&key).await {
+                Ok(Some((b, etag))) => match Claim::parse(&b) {
+                    Some(c) if c.epoch >= epoch => Some(c),
+                    // Stale (an earlier takeover's), or not one: replaced.
+                    _ => match env.put(&key, &mine.encode(), Cond::Match(&etag)).await {
+                        Ok(_) => Some(mine.clone()),
+                        _ => None,
+                    },
+                },
+                _ => None,
+            },
+            Err(PutErr::Other(_)) => None,
+        };
+        self.claim = found;
+    }
+
     /// Read the lease object, and take it as this node's if it holds the
     /// body of a put this node is not sure of.
     async fn read<E: Env>(&mut self, env: &E) -> Result<(), String> {
@@ -367,11 +495,11 @@ impl Lease {
                         return self.mine(&b, etag, p.sent);
                     }
                 }
-                let since = match &self.state {
-                    State::Other(s) if s.etag == etag => s.since,
-                    _ => now,
+                let (since, gone) = match &self.state {
+                    State::Other(s) if s.etag == etag => (s.since, s.gone),
+                    _ => (now, false),
                 };
-                self.state = State::Other(Seen { etag, since, read: now, body: Body::parse(&b) });
+                self.state = State::Other(Seen { etag, since, read: now, body: Body::parse(&b), gone });
                 Ok(())
             }
         }
