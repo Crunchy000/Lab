@@ -40,7 +40,10 @@ Every piece of cluster state is a small object a person can read with
 log of who owned the database and when.
 
 ```text
-db/NAME/lease                     owner=NODE epoch=E renewal=R lease_ms=D [addr=A.B.C.D:PORT]
+db/NAME/lease                     owner=NODE epoch=E renewal=R lease_ms=D [addr=A.B.C.D:PORT] [zone=ZONE]
+db/NAME/next                      the warm-up claim: node=NODE epoch=E (below)
+db/NAME/standby                   its standby's lease, the same body (below)
+nodes/NODE                        zone=ZONE addr=A.B.C.D:PORT: the node directory (standby=on)
 peer/key                          the key of the links between nodes (64 hex digits)
 db/NAME/log/00000000000000000001  a record: a group of commits' WAL frames, or an epoch's start
 db/NAME/log/00000000000000000002  ...
@@ -151,8 +154,9 @@ every answered commit that the node's history is the store's, and at the
 end that every answered commit is in the history in the order answered.
 About 11,000 commits, 11,000 reads and 1,700 takeovers in all.
 
-`planted.py` plants bugs each of which the tests must catch (17 with the
-page table's, below): a takeover after half a lease, a lease counted from
+`planted.py` plants bugs each of which the tests must catch (18 with the
+page table's, below): a takeover after half a lease, a standby that takes
+a database its owner gave up idle, a lease counted from
 the answer instead of from sending, no margin for clock rates, a lease
 taken as gone when any run is said to be, every other node's lease
 counted as gone whatever its address, a takeover that does not give the
@@ -224,7 +228,7 @@ C functions it calls (the heap, string functions) are Rust's
 
 ```text
 abi=cap db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT node=NAME [health=8091] [lease_ms=5000] [idle_s=300] [snap_every=1000] [max_mib=64] [max_gib=10] [steps_k=100000]
-    [peers=on|off] [addr=A.B.C.D:PORT]
+    [peers=on|off] [addr=A.B.C.D:PORT] [zone=ZONE] [standby=on|off]
     role=db tcp=own [region=MiB] net=8091 out=A.B.C.D:PORT,subnet:8091 env=/secrets/T/db.env
 ```
 
@@ -379,6 +383,44 @@ On QEMU against moto with `lease_ms=3000`, a dead owner's database was
 served again 3.2 s after the first call. A database nobody calls has
 nothing to fail over: it is taken at its next call, and one whose owner
 gave it up idle is taken at once.
+
+**A warm standby in another zone** (matt, 2026-12-19: "get that ready as
+an option when using S3 standard"). With `zone=ZONE` (the node's
+availability zone) and `standby=on`, each database a node holds gets a
+node in another zone that follows it, so even if the owner's whole zone
+goes, the database is served again a lease later, warm. Only on S3
+Standard: S3 Express One Zone keeps a database in one zone, so a bucket
+whose name ends `--x-s3` with `standby=on` stops the task at its start.
+
+* **The directory.** Each such node writes `nodes/RUN` (its zone and
+  address) at its start and deletes it when drained. An entry whose
+  address another run answers is of a run that is gone: the one who asked
+  deletes it.
+* **Asking.** The owner reads the database's standby lease
+  (`db/NAME/standby`, the same rules as the database's own) every two
+  leases. With no live standby it asks the directory's nodes in other
+  zones, in an order that spreads databases over them (by the SHA-256 of
+  the name and the run), at most every six leases, over the link between
+  nodes (`@standby NAME`, the owner's zone and the run asked), until one
+  says yes.
+* **Standing by.** That node takes the standby lease while the owner is
+  live and in another zone, holds the warm-up claim (`db/NAME/next`) for
+  each of the owner's epochs, and reads the owner's records every second
+  by their numbers (`Log::follow`: one GET when there is nothing new),
+  applying them to the database it restored (restored again from the
+  newest table once its changes pass two checkpoints' worth). It reads the
+  database's lease every third of a lease and takes it once the owner has
+  stopped renewing it, with no request needed; then reads what little it
+  had not yet followed, seals, and gives the standby lease up. A database
+  given up idle it never takes (`Lease::live_only`): it stops standing by.
+* **Cost**, per database with a standby: the standby lease's renewals (as
+  many puts as the database's own lease), one GET a second to follow, and
+  one GET of the owner's every two leases.
+
+On QEMU against moto (`guest/dbstandby.sh`, a 3 s lease): B in zone zb
+stood by for A's database, never C in A's zone; it followed A's writes
+within 0.6 s; when A stopped, B took the database by itself 3.0 s later
+with 0 records left to read; then C stood by for B.
 
 **A cold start** (the first call after the lease was given up, or on a
 node that never held it): the lease taken at once (one read, one put),

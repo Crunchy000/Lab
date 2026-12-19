@@ -281,6 +281,12 @@ impl S3 {
         })
     }
 
+    /// Whether it is a directory bucket (S3 Express One Zone): its objects
+    /// are in one availability zone.
+    pub fn one_zone(&self) -> bool {
+        self.directory
+    }
+
     /// The store's address, as in the Host header.
     pub fn host(&self) -> &str {
         &self.host

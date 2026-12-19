@@ -136,6 +136,45 @@ impl Shelf {
         self.warm = None;
     }
 
+    /// The last record a restore ahead of the lease holds, if there is one.
+    pub fn warm_last(&self) -> Option<u64> {
+        self.warm.as_ref().map(|w| w.log.last())
+    }
+
+    /// A standby's step (`dbshard::lease`, "A standby"): restore the
+    /// database ahead of its lease if it is not yet, else read the records
+    /// the owner stored since (by number: one read when there are none) and
+    /// apply them. Restored again from the newest table once its changes
+    /// since the table pass twice a checkpoint's. A line for the log when it
+    /// restored.
+    pub async fn follow<E: Env>(&mut self, env: &E) -> Result<Option<String>, String> {
+        if self.open.is_some() {
+            return Ok(None);
+        }
+        if self.warm.as_ref().is_some_and(|w| w.img.overlay_bytes() > 2 * CHECKPOINT_BYTES) {
+            self.warm = None;
+        }
+        let Some(w) = self.warm.as_mut() else { return self.warm(env).await };
+        let mut out = log::Restored::default();
+        match w.log.follow(env, &mut out).await {
+            // The store did not answer: the same again at the next step.
+            Err(Error::Store(e)) => return Err(e),
+            Err(e) => {
+                // Restored again at the next step.
+                self.warm = None;
+                return Err(err(&e));
+            }
+            Ok(_) => {}
+        }
+        for p in &out.payloads {
+            if let Err(e) = pages::apply_image(&mut w.img, p) {
+                self.warm = None;
+                return Err(e);
+            }
+        }
+        Ok(None)
+    }
+
     /// Restore the database ahead of taking its lease, sealing nothing:
     /// the table's root and leaves, the records after it, page 1's chunk.
     /// Nothing if it is in memory already. Its line for the log, if it ran.

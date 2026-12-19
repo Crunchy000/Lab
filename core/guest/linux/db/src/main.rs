@@ -1,6 +1,7 @@
 //! `db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT[&region=R] node=NAME
 //! [health=8091] [lease_ms=5000] [idle_s=300] [snap_every=1000]
-//! [max_mib=64] [max_gib=10] [steps_k=100000] [peers=on|off] [addr=A.B.C.D:PORT]`
+//! [max_mib=64] [max_gib=10] [steps_k=100000] [peers=on|off] [addr=A.B.C.D:PORT]
+//! [zone=ZONE] [standby=on|off]`
 //! (Cargo.toml): the machine's db task (`role=db`, `SQLSHARD.md`), a
 //! capability task.
 //!
@@ -49,6 +50,11 @@
 //!   Of the nodes waiting out a lease, the one whose warm-up claim stored
 //!   restores the database meanwhile (`Shelf::warm`). `POST /drain` gives
 //!   every database up, for the next node to take at once.
+//! * **A standby in another zone** (`zone=`, `standby=on`, S3 Standard;
+//!   `standby_step`). Each database this node holds gets a node of the
+//!   directory (`nodes/RUN`) in another zone that follows its log and takes
+//!   it over by itself when this node stops; and this node stands by for
+//!   others'.
 //! * **Health.** Its own TCP port (`health=`) answers `GET /health` 200,
 //!   `GET /db/NAME/health` 200 only while it serves database NAME, and
 //!   `GET /status` with every lease it knows of and the databases in
@@ -200,6 +206,18 @@ struct Held {
     gone: Option<String>,
     /// This node holds the warm-up claim, and asked for the restore.
     warming: bool,
+    /// The owner asked this node to stand by for it (`standby_asked`).
+    stand: bool,
+    /// This node stands by for it, and since which of the owner's epochs
+    /// it holds the warm-up claim; when it last read the owner's records.
+    standing: bool,
+    claimed: u64,
+    followed: u64,
+    /// The owner: its standby as last read, when (`now_ms`), and when it
+    /// last asked a node to stand by.
+    standby_of: Option<lease::Owner>,
+    standby_checked: u64,
+    standby_asked: u64,
 }
 
 /// A batch waiting for its group, and where its answer goes.
@@ -332,6 +350,24 @@ struct State {
     /// Asked to give every database up (`POST /drain`): it takes none, and
     /// releases each it holds once its group is done.
     draining: Cell<bool>,
+    /// This node's availability zone (`zone=`), and whether databases get a
+    /// standby in another zone (`standby=on`).
+    zone: Option<String>,
+    standby: bool,
+    /// Where other nodes send this node batches.
+    addr: Option<String>,
+    /// The node directory (`nodes/RUN`), as last listed (`now_ms`, entries).
+    dir: RefCell<(u64, Vec<Peer>)>,
+    /// Databases to find a standby for (the main loop spawns `ask_standby`).
+    asks: RefCell<Vec<String>>,
+}
+
+/// A node in the directory: its run, zone and address.
+#[derive(Clone)]
+struct Peer {
+    run: String,
+    zone: String,
+    addr: String,
 }
 
 /// A link to another node's db task, set up.
@@ -358,7 +394,7 @@ fn quit(s: &str) -> ! {
 fn main() {
     let mut url = None;
     let (mut node, mut health, mut lease_ms, mut idle_s, mut snap_every, mut max_mib, mut max_gib, mut steps_k) = (None, 8091u16, 5_000u64, 300u64, 1000u64, 64u64, 10u64, 100_000u64);
-    let (mut peers, mut addr) = (true, None);
+    let (mut peers, mut addr, mut zone, mut standby) = (true, None, None, false);
     for a in rt::args().iter().skip(1) {
         let num = |v: &str, lo: u64, hi: u64| v.parse::<u64>().ok().filter(|n| (lo..=hi).contains(n)).unwrap_or_else(|| quit(&format!("{a}: out of range ({lo} to {hi})")));
         match a.split_once('=') {
@@ -373,14 +409,23 @@ fn main() {
             Some(("steps_k", v)) => steps_k = num(v, 1, 1 << 40),
             Some(("peers", "on")) => peers = true,
             Some(("peers", "off")) => peers = false,
+            Some(("zone", v)) if lease::is_zone(v) => zone = Some(v.to_string()),
+            Some(("standby", "on")) => standby = true,
+            Some(("standby", "off")) => standby = false,
             Some(("addr", v)) if lease::is_addr(v) => addr = Some(v.to_string()),
             Some(("role", "db")) => {}
-            _ => quit(&format!("{a}: not a word it takes (s3://... node=NAME [health=] [lease_ms=] [idle_s=] [snap_every=] [max_mib=] [max_gib=] [steps_k=] [peers=on|off] [addr=A.B.C.D:PORT])")),
+            _ => quit(&format!("{a}: not a word it takes (s3://... node=NAME [health=] [lease_ms=] [idle_s=] [snap_every=] [max_mib=] [max_gib=] [steps_k=] [peers=on|off] [addr=A.B.C.D:PORT] [zone=ZONE] [standby=on|off])")),
         }
     }
     let url = url.unwrap_or_else(|| quit("give the store, s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT"));
     let node = node.unwrap_or_else(|| quit("give this node's name, node=NAME"));
     let s3 = S3::parse(&url, rt::env).unwrap_or_else(|e| quit(&e));
+    if standby && s3.one_zone() {
+        quit("standby=on: this bucket is S3 Express One Zone, which keeps a database in one zone, so a standby in another zone would not outlast it: use S3 Standard");
+    }
+    if standby && (zone.is_none() || !peers) {
+        quit("standby=on needs zone=ZONE (this node's availability zone) and peers=on");
+    }
     let mut seed = [0u8; 16];
     let _ = capabi::random_get(&mut seed);
     db::vfs::seed(u64::from_le_bytes(seed[..8].try_into().unwrap()));
@@ -419,6 +464,11 @@ fn main() {
     };
     let lower = disk.clone().map(|d| d as Arc<dyn dbshard::table::Lower>);
     let cfg = shelf::Config { log: dbshard::log::Config::default(), limits: Limits { max_bytes: max_gib << 30, steps_k, cache_bytes: (max_mib as usize) << 20 }, snap_every, lower };
+    match (&zone, standby) {
+        (Some(z), true) => say(&format!("zone {z}: a node in another zone stands by for each database this node holds, and this node for others'")),
+        (Some(z), false) => say(&format!("zone {z}: no standbys (standby=off)")),
+        (None, _) => {}
+    }
     let st = Rc::new(State {
         // A record, or a snapshot from before page tables (at most 64 MiB).
         store: Store { s3, max_get: ((max_mib.max(64) as usize) << 20) + (1 << 20) },
@@ -434,12 +484,20 @@ fn main() {
         sessions: Cell::new(0),
         lease_ms,
         draining: Cell::new(false),
+        zone,
+        standby,
+        addr: addr.clone(),
+        dir: RefCell::new((0, Vec::new())),
+        asks: RefCell::new(Vec::new()),
     });
 
     let mut ex = Exec::new();
     ex.spawn(leases(st.clone(), me, addr, lease::Config { lease_ms }, idle_s * 1_000_000));
     if peers {
         ex.spawn(peer_key(st.clone(), env_key));
+    }
+    if st.standby {
+        ex.spawn(register(st.clone()));
     }
     ex.spawn(async {
         loop {
@@ -474,7 +532,11 @@ fn main() {
         let links: Vec<Link> = NEW_LINKS.with(core::mem::take);
         let names: Vec<String> = core::mem::take(&mut *st.start.borrow_mut());
         let asks: Vec<Link> = WHERE_LINKS.with(core::mem::take);
-        let started = !links.is_empty() || !names.is_empty() || !asks.is_empty();
+        let standbys: Vec<String> = core::mem::take(&mut *st.asks.borrow_mut());
+        let started = !links.is_empty() || !names.is_empty() || !asks.is_empty() || !standbys.is_empty();
+        for n in standbys {
+            ex.spawn(ask_standby(st.clone(), n));
+        }
         for l in asks {
             ex.spawn(answer_where(st.clone(), l));
         }
@@ -498,12 +560,20 @@ fn main() {
 /// given up when idle, forgotten when long unused.
 async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Config, idle_us: u64) {
     let mut ls: BTreeMap<String, Lease> = BTreeMap::new();
+    // The standbys' leases (`standby=on`): this node's, or the one it
+    // watches as the owner.
+    let mut sls: BTreeMap<String, Lease> = BTreeMap::new();
     loop {
         let names: Vec<String> = st.held.borrow().keys().cloned().collect();
         for name in &names {
-            let l = ls.entry(name.clone()).or_insert_with(|| Lease::new(name, &me, cfg).with_addr(addr.clone()));
+            let l = ls.entry(name.clone()).or_insert_with(|| Lease::new(name, &me, cfg).with_addr(addr.clone()).with_zone(st.zone.clone()));
             let draining = st.draining.get();
-            let (want, wake, gone) = held(&st, name, |h| (now_us() < h.wanted_until && !draining, core::mem::take(&mut h.wake), h.gone.take()));
+            let (asked, wake, gone) = held(&st, name, |h| (now_us() < h.wanted_until && !draining, core::mem::take(&mut h.wake), h.gone.take()));
+            // Standing by, this node wants the database whenever its owner
+            // stops renewing it, but not one given up idle.
+            let standing = sls.get(name).is_some_and(|s| s.serving(st.store.now_ms()).is_some()) && !draining;
+            l.live_only(standing && !asked);
+            let want = asked || standing;
             if let Some(g) = gone {
                 l.owner_gone(&g);
             }
@@ -536,6 +606,10 @@ async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Con
             } else if was && !warming && l.serving(st.store.now_ms()).is_none() {
                 cool_down(&st, name);
             }
+            if st.standby {
+                let sl = sls.entry(name.clone()).or_insert_with(|| Lease::standby(name, &me, cfg).with_addr(addr.clone()).with_zone(st.zone.clone()));
+                standby_step(&st, name, l, sl, draining).await;
+            }
             // Idle, or drained: give it up, and the database's memory, so
             // the leases renewed are those of the databases in use. Drained,
             // it takes no new batch meanwhile (below), and goes once the
@@ -565,11 +639,12 @@ async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Con
         let now = now_us();
         let gone: Vec<String> = names
             .iter()
-            .filter(|n| !ls.get(*n).is_some_and(|l| l.busy()) && held(&st, n, |h| h.serving.is_none() && !h.wake && now >= h.wanted_until && now >= h.used + FORGET_US))
+            .filter(|n| !ls.get(*n).is_some_and(|l| l.busy()) && !sls.get(*n).is_some_and(|l| l.busy()) && held(&st, n, |h| h.serving.is_none() && !h.wake && !h.stand && now >= h.wanted_until && now >= h.used + FORGET_US))
             .cloned()
             .collect();
         for n in gone {
             ls.remove(&n);
+            sls.remove(&n);
             st.held.borrow_mut().remove(&n);
             // A restore ahead of a lease no one took here.
             let mut dbs = st.dbs.borrow_mut();
@@ -589,6 +664,198 @@ async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Con
         let until = next.min(st.store.now_ms() + 100);
         exec::sleep_until(until * 1000).await;
     }
+}
+
+/// How often a standby reads the records its owner stored since.
+const FOLLOW_MS: u64 = 1_000;
+
+/// One pass of the standby's part for database `name` (`standby=on`;
+/// SQLSHARD.md, "A warm standby in another zone"), beside its lease `l`.
+///
+/// * **The owner** reads the standby's lease (`sl`) every two leases; with
+///   no live standby, it asks a node in another zone at most every six
+///   (`ask_standby`). It holds no standby lease itself.
+/// * **Asked to stand by**, a node takes the standby lease while the
+///   database's owner is live (renewing, not given up) and in another
+///   zone, then holds the warm-up claim for each of the owner's epochs,
+///   reads the owner's records every `FOLLOW_MS`, and, through its lease
+///   loop, takes the database when the owner stops renewing it. Once the
+///   database is its own, or given up, or the owner is in its zone, it gives
+///   the standby lease up.
+async fn standby_step(st: &Rc<State>, name: &str, l: &mut Lease, sl: &mut Lease, draining: bool) {
+    let now = st.store.now_ms();
+    let lease_ms = st.lease_ms;
+    if l.serving(now).is_some() {
+        if sl.serving(now).is_some() {
+            let _ = sl.release(&st.store).await;
+            held(st, name, |h| {
+                h.stand = false;
+                h.standing = false;
+                // Taken over: its idle time counts from now.
+                h.used = now_us();
+            });
+            say(&format!("{name}: this node, which stood by, holds it now: no longer standing by"));
+        }
+        let (checked, asked) = held(st, name, |h| (h.standby_checked, h.standby_asked));
+        // (0: never, and the clock counts from this node's start.)
+        if checked == 0 || now >= checked + 2 * lease_ms {
+            sl.wake();
+            let _ = sl.step(&st.store, false).await;
+            let of = sl.elsewhere();
+            let new = held(st, name, |h| {
+                h.standby_checked = now;
+                let new = of.as_ref().map(|o| &o.node) != h.standby_of.as_ref().map(|o| &o.node);
+                h.standby_of = of.clone();
+                new
+            });
+            if let (true, Some(o)) = (new, &of) {
+                say(&format!("{name}: {} stands by for it, in zone {}", o.node, o.zone.as_deref().unwrap_or("-")));
+            }
+            if of.is_none() && !draining && (asked == 0 || now >= asked + 6 * lease_ms) {
+                held(st, name, |h| h.standby_asked = now);
+                st.asks.borrow_mut().push(name.to_string());
+            }
+        }
+        return;
+    }
+    let owner_ok = l.seen().is_some_and(|b| b.lease_ms > 0 && b.owner != st.me && b.zone.is_some() && b.zone != st.zone);
+    let stand = held(st, name, |h| h.stand) && owner_ok && !draining;
+    if (stand || sl.busy()) && sl.due(now) {
+        if let Err(e) = sl.step(&st.store, stand).await {
+            say(&format!("{name}: its standby's lease: {e}"));
+        }
+    }
+    let holds = sl.serving(st.store.now_ms()).is_some();
+    if holds && !stand {
+        let _ = sl.release(&st.store).await;
+        cool_down(st, name);
+        let why = if draining { "drained" } else if l.seen().is_some_and(|b| b.lease_ms == 0) { "given up idle" } else { "its owner is in this zone, or gone" };
+        held(st, name, |h| {
+            h.stand = false;
+            h.standing = false;
+            h.warming = false;
+        });
+        return say(&format!("{name}: no longer standing by ({why})"));
+    }
+    if !holds {
+        held(st, name, |h| h.standing = false);
+        return;
+    }
+    let epoch = l.seen().map_or(0, |b| b.epoch);
+    let (claimed, followed, was) = held(st, name, |h| (h.claimed, h.followed, core::mem::replace(&mut h.standing, true)));
+    if !was {
+        say(&format!("{name}: standing by for {} in zone {}", l.seen().map_or("-", |b| b.owner.as_str()), l.seen().and_then(|b| b.zone.as_deref()).unwrap_or("-")));
+    }
+    if claimed != epoch {
+        l.claim_now(&st.store).await;
+        held(st, name, |h| h.claimed = epoch);
+    }
+    if followed == 0 || now >= followed + FOLLOW_MS {
+        held(st, name, |h| {
+            h.followed = now;
+            h.warming = true;
+        });
+        warm_up(st, name);
+    }
+}
+
+/// The node directory (`nodes/RUN`: `zone=ZONE addr=A.B.C.D:PORT`), listed
+/// again once a minute at most.
+async fn directory(st: &Rc<State>) -> Vec<Peer> {
+    let now = st.store.now_ms();
+    {
+        let d = st.dir.borrow();
+        if d.0 != 0 && now < d.0 + 60_000 {
+            return d.1.clone();
+        }
+    }
+    let Ok(keys) = st.store.list("nodes/", None).await else { return st.dir.borrow().1.clone() };
+    let got = dbshard::log::join_all(keys.iter().map(|k| st.store.get(k)).collect()).await;
+    let mut out = Vec::new();
+    for (k, g) in keys.iter().zip(got) {
+        let (Some(run), Ok(Some((b, _)))) = (k.strip_prefix("nodes/"), g) else { continue };
+        let line = String::from_utf8_lossy(&b);
+        let mut w = line.trim_end().split(' ');
+        let (Some(z), Some(a)) = (w.next().and_then(|x| x.strip_prefix("zone=")), w.next().and_then(|x| x.strip_prefix("addr="))) else { continue };
+        if lease::is_zone(z) && lease::is_addr(a) {
+            out.push(Peer { run: run.to_string(), zone: z.to_string(), addr: a.to_string() });
+        }
+    }
+    *st.dir.borrow_mut() = (now, out.clone());
+    out
+}
+
+/// The owner of database `name`, with no standby: ask the nodes of the
+/// directory in other zones, in an order that spreads databases over them
+/// (by the SHA-256 of the name and the run), until one says it will stand
+/// by. An entry whose address another run answers is of a run that is
+/// gone: deleted.
+async fn ask_standby(st: Rc<State>, name: String) {
+    let mut c: Vec<Peer> = directory(&st).await.into_iter().filter(|p| p.run != st.me && Some(&p.zone) != st.zone.as_ref()).collect();
+    c.sort_by_key(|p| dbshard::sha256(&[name.as_bytes(), b" ", p.run.as_bytes()]));
+    let zone = st.zone.clone().unwrap_or_default();
+    for p in &c {
+        let req = Request { tenant: String::from(STANDBY), name: name.clone(), body: format!("{zone} {}\n", p.run).into_bytes() }.encode();
+        match send_to(&st, &p.addr, &req).await {
+            Sent::Reply(Reply::Answer(b)) if b.starts_with(b"HTTP/1.1 200") => {
+                return say(&format!("{name}: asked {} in zone {} to stand by", p.run, p.zone));
+            }
+            Sent::Reply(Reply::NotHere(by, _)) if by != p.run => {
+                let key = format!("nodes/{}", p.run);
+                let _ = st.store.s3.object("DELETE", &key, &[], b"", 0).await;
+                st.dir.borrow_mut().1.retain(|q| q.run != p.run);
+                say(&format!("{key}: {by} answers at {}: that run is gone, its entry deleted", p.addr));
+            }
+            _ => {}
+        }
+    }
+    // List the directory again next time: a node may have come since.
+    st.dir.borrow_mut().0 = 0;
+    say(&format!("{name}: no node in another zone to stand by for it ({} asked)", c.len()));
+}
+
+/// This node in the directory (`nodes/RUN`), for owners in other zones to
+/// ask it to stand by; deleted when it is drained.
+async fn register(st: Rc<State>) {
+    let (Some(z), Some(a)) = (st.zone.clone(), st.addr.clone()) else { return };
+    let key = format!("nodes/{}", st.me);
+    loop {
+        match st.store.put(&key, format!("zone={z} addr={a}\n").as_bytes(), Cond::Absent).await {
+            Ok(_) | Err(PutErr::Conflict) => return say(&format!("in the node directory as {key}: zone {z}, at {a}")),
+            Err(PutErr::Other(e)) => say(&format!("{key}: {e}")),
+        }
+        exec::sleep_until(now_us() + 1_000_000).await;
+    }
+}
+
+/// The tenant word of a request that asks a node to stand by (no tenant's
+/// is: a core's tag names tenants by number).
+const STANDBY: &str = "@standby";
+
+/// A request to stand by for database `name` (`ZONE RUN\n`: the owner's
+/// zone, the run it meant to ask): taken if this node is that run, has
+/// `standby=on`, is in another zone and is not drained.
+fn standby_asked(st: &Rc<State>, name: &str, body: &[u8]) -> Reply {
+    let http = |why: &str| format!("HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\n\r\n{why}", why.len()).into_bytes();
+    let no = |why: &str| Reply::Answer(http(why));
+    let line = String::from_utf8_lossy(body);
+    let mut w = line.trim_end().split(' ');
+    let (Some(zone), Some(run)) = (w.next(), w.next()) else { return no("not a request to stand by") };
+    if run != st.me {
+        return Reply::NotHere(st.me.clone(), http("another run"));
+    }
+    if !st.standby || st.draining.get() {
+        return no("this node does not stand by");
+    }
+    if st.zone.as_deref() == Some(zone) {
+        return no("this node is in the owner's zone");
+    }
+    held(st, name, |h| {
+        h.stand = true;
+        h.wake = true;
+        h.used = now_us();
+    });
+    Reply::Answer(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec())
 }
 
 /// What the lease loop and the requests share about database `name`'s
@@ -859,7 +1126,7 @@ async fn worker(st: Rc<State>, name: String) {
         };
         if waiting.is_empty() {
             // Warming up: restored ahead of the lease, nothing sealed.
-            match shelf.warm(&st.store).await {
+            match shelf.follow(&st.store).await {
                 Ok(Some(line)) => say(&format!("{name}: {line}")),
                 Ok(None) => {}
                 Err(e) => say(&format!("{name}: warming up: {e}")),
@@ -1143,6 +1410,9 @@ async fn peer_session(st: Rc<State>, tcp: Tcp, cn: [u8; 32], mut inb: Vec<u8>) {
 /// Another node's batch: run here if this node serves its database, else
 /// `retry` (certainly not run), and that node looks again.
 async fn owner_batch(st: &Rc<State>, req: Request) -> Reply {
+    if req.tenant == STANDBY {
+        return standby_asked(st, &req.name, &req.body);
+    }
     held(st, &req.name, |h| h.used = now_us());
     if serving(st, &req.name).is_none() {
         return Reply::NotHere(st.me.clone(), wire::http_answer(&Answer::Retry(format!("{} does not serve {} now", st.me, req.name))));
@@ -1208,6 +1478,9 @@ async fn drain(st: &Rc<State>, req: &[u8]) -> (&'static str, String) {
     }
     if !st.draining.replace(true) {
         say("drained: taking no database, giving up each one held");
+        if st.standby {
+            let _ = st.store.s3.object("DELETE", &format!("nodes/{}", st.me), &[], b"", 0).await;
+        }
     }
     let t0 = now_us();
     let until = t0 + (st.lease_ms + 2_000) * 1000;
@@ -1281,16 +1554,25 @@ async fn health_check(st: Rc<State>, tcp: Tcp) {
                 s.push_str(&format!("; {} batches sent to its owner", h.sent));
             }
             s.push_str(&format!("; {} reads of its lease while not held, {} batches turned away, {} not sent", h.reads, h.turned, h.unsent));
+            if h.standing {
+                s.push_str("; this node stands by for it");
+            }
+            if let (Some(o), true) = (&h.standby_of, h.serving.is_some()) {
+                s.push_str(&format!("; its standby {} in zone {}", o.node, o.zone.as_deref().unwrap_or("-")));
+            }
             s.push('\n');
         }
         for (n, e) in st.dbs.borrow().iter() {
             let mem = e.shelf.as_ref().and_then(|x| x.memory()).map_or(String::new(), |(changed, cached)| format!("; {} KiB of pages changed since its table, {} KiB of its chunks cached", changed >> 10, cached >> 10));
-            s.push_str(&format!("db {n}: {}, {} waiting, {}{mem}\n", match e.shelf.as_ref() {
-                None => "in memory",
-                Some(x) if x.is_open() => "in memory",
-                Some(x) if x.is_warm() => "warmed up ahead of its lease",
-                Some(_) => "not loaded",
-            }, e.queue.len(), e.tally));
+            let state = match e.shelf.as_ref() {
+                None => String::from("in memory"),
+                Some(x) if x.is_open() => String::from("in memory"),
+                Some(x) => match x.warm_last() {
+                    Some(r) => format!("warmed up ahead of its lease, to record {r}"),
+                    None => String::from("not loaded"),
+                },
+            };
+            s.push_str(&format!("db {n}: {state}, {} waiting, {}{mem}\n", e.queue.len(), e.tally));
         }
         ("200 OK", s)
     } else {

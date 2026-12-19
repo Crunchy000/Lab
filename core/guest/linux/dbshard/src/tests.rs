@@ -251,7 +251,7 @@ fn objects_round_trip() {
     assert!(log_key(DB, 9) < log_key(DB, 10));
     assert_eq!(key_seq(&log_key(DB, 12345)), Some(12345));
     assert_eq!(key_seq("db/app/log/12"), None);
-    let body = Body { owner: "n1-ab".into(), epoch: 4, renewal: 99, lease_ms: 9000, addr: None };
+    let body = Body { owner: "n1-ab".into(), epoch: 4, renewal: 99, lease_ms: 9000, addr: None, zone: None };
     assert_eq!(Body::parse(&body.encode()), Some(body.clone()));
     assert_eq!(Body::parse(b"owner=x epoch=1"), None);
     // The owner's address for other nodes' batches: kept, and only an
@@ -263,6 +263,13 @@ fn objects_round_trip() {
         assert_eq!(Body::parse(format!("owner=x epoch=1 renewal=0 lease_ms=9 addr={bad}").as_bytes()), None, "{bad}");
     }
     assert_eq!(Body::parse(b"owner=x epoch=1 renewal=0 lease_ms=9 addr=1.2.3.4:5 addr=1.2.3.4:5"), None, "addr twice");
+    // The owner's zone: kept, and only a zone's name.
+    let z = Body { zone: Some("use1-az4".into()), ..Body::parse(b"owner=x epoch=1 renewal=0 lease_ms=9 addr=1.2.3.4:5").unwrap() };
+    assert_eq!(z.encode(), b"owner=x epoch=1 renewal=0 lease_ms=9 addr=1.2.3.4:5 zone=use1-az4\n");
+    assert_eq!(Body::parse(&z.encode()), Some(z));
+    for bad in ["", "a b", "a_b", "use1-az4.x", &"z".repeat(33)] {
+        assert_eq!(Body::parse(format!("owner=x epoch=1 renewal=0 lease_ms=9 zone={bad}").as_bytes()), None, "{bad}");
+    }
     assert_eq!(lease::parse_addr("192.168.0.1:443"), Some(([192, 168, 0, 1], 443)));
 }
 
@@ -290,7 +297,7 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
         step(&w, &eb, &mut b, t, true);
         assert_eq!(a.serving(t), Some(1), "{}", a.status(t));
         assert_eq!(b.serving(t), None);
-        assert_eq!(b.elsewhere(), Some(lease::Owner { node: "a".into(), epoch: 1, addr: Some("10.0.0.1:8091".into()) }), "{}", b.status(t));
+        assert_eq!(b.elsewhere(), Some(lease::Owner { node: "a".into(), epoch: 1, addr: Some("10.0.0.1:8091".into()), zone: None }), "{}", b.status(t));
     }
     // A stops (dead). A counts itself the owner until 7/8 of a lease after
     // it sent its last renewal; B takes over only a whole lease after it
@@ -323,7 +330,7 @@ fn a_lease_is_taken_renewed_and_taken_over_only_once_it_runs_out() {
     step(&w, &ea, &mut a, took + 1, true);
     assert_eq!(a.serving(took + 1), None);
     assert!(a.status(took + 1).contains("owner b epoch 2"), "{}", a.status(took + 1));
-    assert_eq!(a.elsewhere(), Some(lease::Owner { node: "b".into(), epoch: 2, addr: Some("10.0.0.2:8091".into()) }));
+    assert_eq!(a.elsewhere(), Some(lease::Owner { node: "b".into(), epoch: 2, addr: Some("10.0.0.2:8091".into()), zone: None }));
 }
 
 /// A node that reads a lease only when asked (the db task, for a shard it
@@ -503,6 +510,62 @@ fn one_waiting_node_warms_up_and_goes_first() {
     assert!(td >= t0 + 2 * 9_000 && td <= t0 + 2 * 9_000 + 3_100, "D took it at {td}");
 }
 
+/// A standby: its own lease beside the database's, one holder at a time,
+/// no warm-up claims of its own; holding the database's warm-up claim for
+/// the owner's epoch, it takes the database first when the owner stops,
+/// and a node that wants it meanwhile waits a lease more.
+#[test]
+fn a_standby_holds_its_own_lease_and_goes_first() {
+    let w: W = Rc::new(RefCell::new(World::new(9)));
+    let (ea, es, et, ec) = (NodeEnv::new(&w, 0), NodeEnv::new(&w, 1), NodeEnv::new(&w, 2), NodeEnv::new(&w, 3));
+    let mut a = Lease::new("app", "a", cfg()).with_zone(Some("z1".into()));
+    step(&w, &ea, &mut a, 1_000, true);
+    let mut sl = Lease::standby("app", "s", cfg()).with_zone(Some("z2".into()));
+    let mut tl = Lease::standby("app", "t", cfg()).with_zone(Some("z3".into()));
+    step(&w, &es, &mut sl, 1_000, true);
+    step(&w, &et, &mut tl, 1_000, true);
+    assert_eq!(sl.serving(1_000), Some(1), "S stands by");
+    assert_eq!(tl.serving(1_000), None);
+    assert_eq!(tl.elsewhere().map(|o| (o.node, o.zone)), Some(("s".into(), Some("z2".into()))));
+    assert!(!w.borrow().objects.contains_key("db/app/next"), "a standby's lease makes no claim");
+    assert_eq!(Body::parse(&w.borrow().objects["db/app/lease"].0).unwrap().zone.as_deref(), Some("z1"));
+    // S watches the database's lease and claims its warm-up for A's epoch.
+    let mut s = Lease::new("app", "s", cfg()).with_zone(Some("z2".into()));
+    step(&w, &es, &mut s, 1_000, true);
+    assert_eq!(s.seen().map(|b| b.zone.clone()), Some(Some("z1".into())));
+    block_on(s.claim_now(&es));
+    assert!(s.warming());
+    // A stops after 1 000. S and C want it: S takes it a lease after it
+    // first read A's last renewal; C would have waited a lease more.
+    let mut c = Lease::new("app", "c", cfg());
+    let (mut ts, mut tc) = (None, None);
+    for t in (1_100..40_000).step_by(100) {
+        step(&w, &es, &mut sl, t, true);
+        step(&w, &es, &mut s, t, true);
+        step(&w, &ec, &mut c, t, true);
+        ts = ts.or(s.serving(t).map(|_| t));
+        tc = tc.or(c.serving(t).map(|_| t));
+        if ts.is_some() {
+            break;
+        }
+    }
+    let ts = ts.unwrap();
+    assert!(tc.is_none() && ts <= 1_000 + 9_000 + 3_100, "S took it at {ts}, C {tc:?}");
+    assert_eq!(s.serving(ts), Some(2));
+    // S gives it up idle. T, standing by and wanting it only as a standby
+    // (live_only), never takes a database given up: the next request does.
+    block_on(s.release(&es)).unwrap();
+    let mut t = Lease::new("app", "t", cfg());
+    t.live_only(true);
+    for x in (ts + 100..ts + 30_000).step_by(1_000) {
+        step(&w, &et, &mut t, x, true);
+        assert_eq!(t.serving(x), None, "{}", t.status(x));
+    }
+    t.live_only(false);
+    step(&w, &et, &mut t, ts + 31_000, true);
+    assert_eq!(t.serving(ts + 31_000), Some(3), "wanted by a request: taken at once");
+}
+
 #[test]
 fn a_renewal_that_stored_but_was_not_answered_is_recognised() {
     let w: W = Rc::new(RefCell::new(World::new(3)));
@@ -603,6 +666,36 @@ fn a_database_restored_while_its_owner_writes_catches_up_before_its_seal() {
     assert_eq!(block_on(la.append(&ea, vec![99])), Err(Error::Deposed));
     block_on(lb.append(&eb, vec![26])).unwrap();
     assert_eq!(w.borrow().history(DB), (0..27u8).map(|i| vec![i]).collect::<Vec<_>>());
+}
+
+/// A standby follows the owner's log by number: nothing new costs one
+/// read; a burst is read in growing windows; a damaged record is refused.
+#[test]
+fn a_standby_follows_the_log_by_number() {
+    let w: W = Rc::new(RefCell::new(World::new(8)));
+    let (ea, eb) = (NodeEnv::new(&w, 0), NodeEnv::new(&w, 1));
+    let (mut la, _) = open(&ea, 1).unwrap();
+    block_on(la.append(&ea, vec![0])).unwrap();
+    let (mut lb, mut r) = block_on(Log::restore(&eb, DB, log::Config::default())).unwrap();
+    r.payloads.clear();
+    let gets = w.borrow().gets;
+    assert_eq!(block_on(lb.follow(&eb, &mut r)), Ok(0));
+    assert_eq!(w.borrow().gets, gets + 1, "nothing new: one read");
+    for i in 1..40u8 {
+        block_on(la.append(&ea, vec![i])).unwrap();
+    }
+    assert_eq!(block_on(lb.follow(&eb, &mut r)), Ok(39));
+    assert_eq!(r.payloads, (1..40u8).map(|i| vec![i]).collect::<Vec<_>>());
+    block_on(la.append(&ea, vec![40])).unwrap();
+    assert_eq!(block_on(lb.follow(&eb, &mut r)), Ok(1));
+    // Then it takes over: nothing more to read, and its seal stores.
+    block_on(lb.seal(&eb, 2, &mut r)).unwrap();
+    assert_eq!(block_on(la.append(&ea, vec![99])), Err(Error::Deposed));
+    // One swapped for another history's: refused.
+    let k = log_key(DB, lb.last() + 1);
+    let other = Record { kind: Kind::Data, epoch: 9, seq: lb.last() + 1, prev: [0; 32], payload: vec![] };
+    w.borrow_mut().objects.insert(k, (other.encode(), "\"x\"".into()));
+    assert!(matches!(block_on(lb.follow(&eb, &mut r)), Err(Error::Broken(_))));
 }
 
 #[test]
