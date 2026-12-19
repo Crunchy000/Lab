@@ -18,28 +18,52 @@
 //! * A group whose put stayed unanswered is `unknown` for the batches that
 //!   changed something, and the database dropped: opening it again from
 //!   the store finds out what stored.
+//!
+//! A database bigger than RAM (`SQLSHARD.md`, "Databases bigger than
+//! RAM"): restored from its page table's root and leaves and the records
+//! after it, no chunk read. A batch that faults (a page whose chunk is not
+//! in memory) is run again once its chunks are fetched, at most
+//! `MAX_FAULTS` times; the chunks after a faulting one are fetched with
+//! it when reads walk forward. A **checkpoint** folds the pages changed
+//! since the table into a new one once `snap_every` records or
+//! `CHECKPOINT_BYTES` of them have gathered; the database's groups wait
+//! while it runs.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use dbshard::log::{self, Error, Log};
+use alloc::sync::Arc;
+use dbshard::table::{self, Image, Lower, Root, Table};
 use dbshard::Env;
 
 use crate::pages;
 use crate::sql::{Db, Limits, Stmt};
+use crate::vfs;
 use crate::wire::Answer;
 
-#[derive(Clone, Copy, Debug)]
+/// Runs of one batch that faulted, at most, before it is answered `retry`.
+pub const MAX_FAULTS: u32 = 64;
+/// Changed pages that start a checkpoint (16 MiB).
+pub const CHECKPOINT_BYTES: usize = 16 << 20;
+/// Chunks fetched at once.
+const FETCH_WINDOW: usize = 16;
+/// The most chunks fetched ahead of a read that walks forward (16 MiB).
+const MAX_AHEAD: u64 = 64;
+
+#[derive(Clone)]
 pub struct Config {
     pub log: log::Config,
     pub limits: Limits,
     /// A snapshot after this many records (1000).
     pub snap_every: u64,
+    /// The node's disk cache of chunks, under each database's in memory.
+    pub lower: Option<Arc<dyn Lower>>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { log: log::Config::default(), limits: Limits::default(), snap_every: 1000 }
+        Config { log: log::Config::default(), limits: Limits::default(), snap_every: 1000, lower: None }
     }
 }
 
@@ -48,6 +72,10 @@ struct Open {
     log: Log,
     /// The record the last snapshot is of.
     snapped: u64,
+    /// Chunks to fetch ahead of the next fault that follows the last one.
+    ahead: u64,
+    /// The last chunk a fault fetched.
+    last_fault: Option<u64>,
 }
 
 pub struct Shelf {
@@ -103,22 +131,41 @@ impl Shelf {
         }
         let t0 = env.now_ms();
         let (log, r) = Log::open(env, &self.prefix, epoch, self.cfg.log).await.map_err(|e| err(&e))?;
-        let snap = r.image.is_some();
-        let mut bytes = r.image.unwrap_or_default();
+        let lim = self.cfg.limits;
+        let (mut img, what) = match &r.image {
+            None => (Image::new(Table::empty(), lim.cache_bytes, lim.max_bytes), "no snapshot".to_string()),
+            Some(b) if table::is_root(b) => {
+                let root = Root::decode(b)?;
+                let t = Table::load(env, &self.prefix, &root).await.map_err(|e| err(&e))?;
+                let n = root.leaves.iter().filter(|h| **h != table::NONE).count();
+                (Image::new(t, lim.cache_bytes, lim.max_bytes), alloc::format!("the table at record {} ({} leaves)", r.base, n))
+            }
+            Some(b) => (pages::image_of(b, lim.cache_bytes, lim.max_bytes)?, alloc::format!("the snapshot at record {}", r.base)),
+        };
+        if let Some(l) = &self.cfg.lower {
+            img.set_lower(l.clone());
+        }
+        let mut changed = 0;
         for p in &r.payloads {
-            pages::apply(&mut bytes, p)?;
+            pages::apply_image(&mut img, p)?;
+            changed += p.len();
+        }
+        // Page 1 (SQLite's header), which every batch reads first.
+        let h = img.chunk_of_page(0);
+        if h != table::NONE && img.chunk_bytes(&h).is_none() {
+            let b = table::fetch(env, &self.prefix, &h).await.map_err(|e| err(&e))?;
+            img.fill(&h, b)?;
         }
         self.note = Some(alloc::format!(
-            "restored under epoch {epoch}: {}, {} records after it, {} bytes, in {} ms",
-            if snap { alloc::format!("the snapshot at record {}", r.base) } else { "no snapshot".to_string() },
+            "restored under epoch {epoch}: {what}, {} records after it ({changed} bytes), {} bytes, in {} ms",
             r.payloads.len(),
-            bytes.len(),
+            img.size(),
             env.now_ms().saturating_sub(t0)
         ));
-        let db = Db::open(bytes, self.cfg.limits)?;
+        let db = Db::open_image(img, lim)?;
         // Opening wrote nothing; start the record of changes clean anyway.
         let _ = pages::take(db.file());
-        self.open = Some(Open { db, log, snapped: r.base });
+        self.open = Some(Open { db, log, snapped: r.base, ahead: 0, last_fault: None });
         Ok(())
     }
 
@@ -128,15 +175,49 @@ impl Shelf {
         if let Err(e) = self.ensure(env, epoch).await {
             return batches.iter().map(|_| Answer::Retry(alloc::format!("the database is not available here now: {e}"))).collect();
         }
+        let prefix = self.prefix.clone();
         let o = self.open.as_mut().unwrap();
-        let mut answers: Vec<Answer> = batches
-            .iter()
-            .map(|b| match o.db.batch(b) {
-                Ok(outs) => Answer::Results(outs),
-                Err(e) => Answer::Sql(e),
-            })
-            .collect();
-        let Some(payload) = pages::take(o.db.file()) else {
+        let mut answers: Vec<Answer> = Vec::with_capacity(batches.len());
+        for b in batches {
+            o.db.file().with(|d| d.img.hold(true));
+            let mut runs = 0;
+            let a = loop {
+                let _ = vfs::faulted();
+                let r = o.db.batch(b);
+                // A batch that failed on a fault changed nothing: fetch
+                // what it needed, and run it again.
+                if r.is_err() && vfs::faulted() {
+                    runs += 1;
+                    if runs > MAX_FAULTS {
+                        break Answer::Retry(alloc::format!("the batch needed more of the database than came in {MAX_FAULTS} fetches"));
+                    }
+                    if let Err(e) = fetch_faults(env, &prefix, o).await {
+                        break Answer::Retry(alloc::format!("the database's pages did not come: {e}"));
+                    }
+                    continue;
+                }
+                break match r {
+                    Ok(outs) => Answer::Results(outs),
+                    Err(e) => Answer::Sql(e),
+                };
+            };
+            o.db.file().with(|d| d.img.hold(false));
+            answers.push(a);
+        }
+        let mut taken = pages::take(o.db.file());
+        for _ in 0..4 {
+            if taken.is_ok() {
+                break;
+            }
+            let _ = fetch_faults(env, &prefix, o).await;
+            taken = pages::take(o.db.file());
+        }
+        let Ok(taken) = taken else {
+            // Never: a piece written is in memory. Nothing was answered.
+            self.open = None;
+            return batches.iter().map(|_| Answer::Retry("the group's pages were not in memory".into())).collect();
+        };
+        let Some(payload) = taken else {
             if !still_owner() {
                 self.open = None;
                 return batches.iter().map(|_| Answer::Retry("this node no longer serves the database".into())).collect();
@@ -159,16 +240,72 @@ impl Shelf {
         }
     }
 
-    /// Store a snapshot if enough records have been written since the last.
-    pub async fn snapshot_if_due<E: Env>(&mut self, env: &E) -> Result<bool, String> {
-        let Some(o) = self.open.as_mut() else { return Ok(false) };
-        if o.log.last() < o.snapped + self.cfg.snap_every {
-            return Ok(false);
-        }
-        o.log.snapshot(env, o.db.image()).await.map_err(|e| err(&e))?;
-        o.snapped = o.log.last();
-        Ok(true)
+    /// Bytes of pages changed since the table, and of chunks cached.
+    pub fn memory(&self) -> Option<(usize, usize)> {
+        self.open.as_ref().map(|o| o.db.file().with(|d| (d.img.overlay_bytes(), d.img.cached_bytes())))
     }
+
+    /// A checkpoint, if `snap_every` records or `CHECKPOINT_BYTES` of
+    /// changed pages have gathered since the last: the new table's chunks
+    /// and leaves, then its root as the snapshot. The record it is of.
+    pub async fn snapshot_if_due<E: Env>(&mut self, env: &E) -> Result<Option<u64>, String> {
+        let Some(o) = self.open.as_mut() else { return Ok(None) };
+        let (seq, head) = (o.log.last(), o.log.head());
+        let changed = o.db.file().with(|d| d.img.overlay_bytes());
+        if seq == o.snapped || (seq < o.snapped + self.cfg.snap_every && changed < CHECKPOINT_BYTES) {
+            return Ok(None);
+        }
+        let file = o.db.file().clone();
+        let plan = file.with(|d| d.img.plan());
+        let built = match plan.build(env, &self.prefix, |h| file.with(|d| d.img.chunk_bytes(h))).await {
+            Ok(b) => b,
+            Err(e) => {
+                file.with(|d| d.img.abandon());
+                return Err(err(&e));
+            }
+        };
+        if let Err(e) = o.log.snapshot_of(env, seq, head, built.table.root().encode()).await {
+            file.with(|d| d.img.abandon());
+            return Err(err(&e));
+        }
+        file.with(|d| d.img.adopt(&plan, built));
+        o.snapped = seq;
+        Ok(Some(seq))
+    }
+}
+
+/// Fetch the chunks the last run faulted on, and, when a fault follows the
+/// last one's chunk, the chunks after it (twice as many each time, up to
+/// `MAX_AHEAD`).
+async fn fetch_faults<E: Env>(env: &E, prefix: &str, o: &mut Open) -> Result<(), String> {
+    let file = o.db.file().clone();
+    let mut want = file.with(|d| d.img.faults());
+    if want.is_empty() {
+        return Err("a fault named no chunk".into());
+    }
+    let first = want.iter().map(|(c, _)| *c).min().unwrap_or(0);
+    let last = want.iter().map(|(c, _)| *c).max().unwrap_or(0);
+    o.ahead = match o.last_fault {
+        Some(l) if first > l && first <= l + o.ahead.max(1) + 1 => (o.ahead.max(1) * 2).min(MAX_AHEAD),
+        _ => 0,
+    };
+    file.with(|d| {
+        for c in last + 1..=last + o.ahead {
+            let h = d.img.table().chunk(c);
+            if h != table::NONE && !d.img.has(&h) && !want.iter().any(|(_, w)| *w == h) {
+                want.push((c, h));
+            }
+        }
+    });
+    o.last_fault = Some(want.iter().map(|(c, _)| *c).max().unwrap_or(last));
+    for w in want.chunks(FETCH_WINDOW) {
+        let got = dbshard::log::join_all(w.iter().map(|(_, h)| table::fetch(env, prefix, h)).collect()).await;
+        for ((_, h), b) in w.iter().zip(got) {
+            let b = b.map_err(|e| err(&e))?;
+            file.with(|d| d.img.fill(h, b))?;
+        }
+    }
+    Ok(())
 }
 
 fn err(e: &Error) -> String {

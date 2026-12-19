@@ -270,6 +270,41 @@ fn put_u64(addr: u64, v: u64) -> u64 {
     if abi::write_u64(crate::cur_pm(), addr, v) { nr::SUCCESS } else { nr::EFAULT }
 }
 
+/// `region_read` and `region_write` on process `k`'s raw region: the
+/// buffer checked whole before the disk is touched, then copied a request
+/// at a time through the verified `sys` calls; every sector through the
+/// verified `volume::at` (`vol.rs`).
+fn region_rw(k: usize, off: u64, buf: u64, len: u64, pn: u64, write: bool) -> u64 {
+    if crate::vol::region_size(k).is_none() {
+        return nr::ENOTCAPABLE;
+    }
+    let len = len.min(nr::REGION_IO_MAX);
+    if !crate::user_can(pn, 8, true) || (len > 0 && !crate::user_can(buf, len, !write)) {
+        return nr::EFAULT;
+    }
+    if len == 0 {
+        return put_u64(pn, 0);
+    }
+    let pm = crate::cur_pm();
+    let r = if write {
+        let mut fill = |o: u64, dst: &mut [u8]| match sys::read_user(pm, buf.wrapping_add(o), dst.len() as u64) {
+            Some(v) if v.len() == dst.len() => {
+                dst.copy_from_slice(&v);
+                true
+            }
+            _ => false,
+        };
+        crate::vol::region_io(k, off, len, crate::vol::Io::Write(&mut fill))
+    } else {
+        let mut put = |o: u64, src: &[u8]| sys::write_user(pm, buf.wrapping_add(o), src.len() as u64, src);
+        crate::vol::region_io(k, off, len, crate::vol::Io::Read(&mut put))
+    };
+    if r < 0 {
+        return from_linux(r);
+    }
+    put_u64(pn, r as u64)
+}
+
 /// ns, from the core's µs.
 fn ns(us: u64) -> u64 {
     us.saturating_mul(1000)
@@ -311,7 +346,8 @@ pub fn call(big: &mut crate::Big, i: usize, c: usize, k: usize, n: u64, a: [u64;
         // gated by the verified envelope (`Shared::control_call`).
         nr::CORE_LOAD..=nr::CORE_CODE => ret(core_call(big, k, n, a)),
         _ => {
-            let held = if n == nr::RANDOM_GET { big.held() } else { None };
+            // The entropy device and the disk are the core's: under its lock.
+            let held = if matches!(n, nr::RANDOM_GET | nr::REGION_READ | nr::REGION_WRITE) { big.held() } else { None };
             let Some(mut p) = crate::proc_mut(k) else { return (ret(nr::ENOSYS), u64::MAX) };
             p.cpu_us = crate::cpu::run_us(k);
             match p.cap_call(held, k, n, a) {
@@ -613,6 +649,16 @@ impl Proc {
             nr::CALL_OPEN => self.call_open(a[0], a[1], a[2]),
             nr::OBJ_OPEN => self.service_open(a[0], crate::linktab::SVC_OBJECTS),
             nr::DB_OPEN => self.service_open(a[0], crate::linktab::SVC_DB),
+            nr::REGION_SIZE => match crate::vol::region_size(self.owner as usize) {
+                Some(b) => put_u64(a[0], b),
+                None => nr::ENOTCAPABLE,
+            },
+            nr::REGION_READ | nr::REGION_WRITE => {
+                if held.is_none() {
+                    return Some(nr::EIO);
+                }
+                region_rw(self.owner as usize, a[0], a[1], a[2], a[3], n == nr::REGION_WRITE)
+            }
             nr::NET_OPEN => {
                 if !self.own_tcp {
                     return Some(nr::ENOTCAPABLE);

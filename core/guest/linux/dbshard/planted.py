@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Planted bugs: each one changes the lease or the log in a way that would
-lose a commit, show a stale read, or let two nodes own a shard, and the
-tests (src/tests.rs) must fail with it. Run from this directory:
+lose a commit, show a stale read, let two nodes own a database, or take
+a page table's object that is not the one named, and the tests
+(src/tests.rs, src/table_tests.rs) must fail with it. Run from this directory:
 
     python3 planted.py [TARGET]        # TARGET defaults to x86_64-unknown-linux-gnu
 """
@@ -33,6 +34,24 @@ BUGS = [
     ("restores past a missing record", "src/log.rs",
      "Some(_) => return Err(Error::Broken(format!(\"{}: missing (the next is {key})\", log_key(prefix, next)))),",
      "Some(s) => next = s,"),
+    ("keeps a chunk without checking it is the one of that name", "src/table.rs",
+     "    b.len() == CHUNK && &sha256(&[b]) == h\n",
+     "    b.len() == CHUNK\n"),
+    ("takes a leaf without checking it is the one of that name", "src/table.rs",
+     "    if &sha256(&[b]) != want {",
+     "    if false && &sha256(&[b]) != want {"),
+    ("drops from the overlay a page written while the checkpoint was built", "src/table.rs",
+     "plan.pages.get(p).map_or(true, |(pw, _)| pw != w)",
+     "plan.pages.get(p).is_none()"),
+    ("reads the table's old bytes past where the database shrank", "src/table.rs",
+     "self.low.min(self.table.size).saturating_sub(start)",
+     "self.table.size.saturating_sub(start)"),
+    ("uses a chunk from the disk without checking it", "src/table.rs",
+     "        if !chunk_ok(&b, h) {\n            self.lower_bad += 1;",
+     "        if false {\n            self.lower_bad += 1;"),
+    ("folds the old chunk's bytes past where the database shrank", "src/table.rs",
+     "let keep = self.low.min(self.base.size).min(self.size).saturating_sub(cs)",
+     "let keep = self.base.size.min(self.size).saturating_sub(cs)"),
 ]
 
 

@@ -86,6 +86,7 @@ library both include.
 | 89 | `db_open(*fd)` | a registry run's database call: the connecting end of a link to the db task (`role=db`), the core's tag (the run's tenant and its function) already in it. NOTCAPABLE without `db` on its line, DQUOT past 32 for this request, BUSY with six open, AGAIN while the db task's backlog is full (below, "Databases") |
 | 90 | `call_open(name, len, *fd)` | a run's call to another function, NAME, of its own tenant: the connecting end of a link to the egress task, which routes it to NAME; the core's tag (caller and NAME) already in it. NOTCAPABLE unless its tenant's line names NAME in `call=`, DQUOT past 32 for this request, BUSY with six open (calls and outgoing requests together), AGAIN while the egress task's backlog is full (below, "Calls between functions") |
 | 91 | `obj_open(*fd)` | a registry run's object call: the connecting end of a link to the objects task (`role=objects`), the core's tag for the run's tenant already in it; counted as `fetch_open` is, against its tenant's `obj=` (below, "Object storage") |
+| 92, 93, 94 | `region_size(*bytes)`, `region_read(off, buf, len, *n)`, `region_write(off, buf, len, *n)` | the db task's (`role=db`) raw disk region (`region=MiB`), its chunk cache: its size, and up to 1 MiB read or written at a byte offset in it (sector-aligned or not), through `vol::region_io` under the kernel lock; a read stops at its end, a write is cut short there, and one starting at it is NOSPC. NOTCAPABLE for a task with no region (below, "The db task") |
 
 Calls 64 to 72 are the ones WebAssembly has as instructions (memory.grow,
 atomics) or keeps for itself (a thread's stack). A native task needs them as
@@ -200,8 +201,9 @@ calls `0x1002` to `0x1008` used for `apptcp` until December 2026.
 `net_block` gives a block of local ports for connections out (the log
 shipper's to object storage); the frames of those connections come in on
 the same descriptor, and go out only to an address its `out=` list names.
-UDP is left out. A raw disk region (`region=`) is still refused to a capability
-task. `guest/cap.sh` checks each call and refusal, and `guest/capfuzz.sh`
+UDP is left out. A raw disk region (`region=`) is refused to every capability
+task but the db task (`role=db`), which caches its databases' chunks on it
+(calls 92 to 94). `guest/cap.sh` checks each call and refusal, and `guest/capfuzz.sh`
 fuzzes them on a real network descriptor.
 
 ## The shared gateway
@@ -833,9 +835,9 @@ lease per database, the log, failover and routing.
 
   ```text
   net=8091 abi=cap db s3://BUCKET[/PREFIX]?endpoint=[https://]A.B.C.D[:PORT][&host=NAME][&region=R][&keys=imds]
-      node=NAME [health=8091] [lease_ms=10000] [idle_s=300] [snap_every=1000] [max_mib=64] [steps_k=100000]
+      node=NAME [health=8091] [lease_ms=10000] [idle_s=300] [snap_every=1000] [max_mib=64] [max_gib=10] [steps_k=100000]
       [peers=on|off] [addr=A.B.C.D:PORT]
-      role=db tcp=own listen=NAME out=A.B.C.D:PORT[,169.254.169.254:80][,subnet:8091] [env=/secrets/T/db.env]
+      role=db tcp=own [region=MiB] listen=NAME out=A.B.C.D:PORT[,169.254.169.254:80][,subnet:8091] [env=/secrets/T/db.env]
   ```
 
   The store over plain HTTP, or HTTPS (`s3cap`'s TLS, `guest/linux/captls`:
@@ -857,6 +859,17 @@ lease per database, the log, failover and routing.
   restore took. Its health port answers `GET /health` (200 while it runs,
   for the balancer), `GET /db/NAME/health` (200 only while it serves NAME)
   and `GET /status`.
+
+  **Bigger than RAM** (`SQLSHARD.md`, "Databases bigger than RAM"). A
+  database is a page table in the store: chunks of 64 pages by SHA-256,
+  leaves of 1024 chunks, a root in each snapshot. A restore reads the root,
+  the leaves and the records since; pages are read as SQLite asks for them.
+  `max_gib=` (1 to 64, 10 by default) is the largest a database may grow,
+  `max_mib=` the RAM each one's chunks may take. With `region=MiB` the task
+  keeps chunks on the node's disk too (`db/src/disk.rs`, slots of 256 KiB,
+  CLOCK eviction, every chunk read back checked by its hash): the disk is
+  never trusted and never needed, and starts empty at each boot. Its
+  status page counts the slots in use and the chunks read and written.
 
   **From any node.** A batch for a database another node holds goes to
   that node's db task, at the address its lease names (`addr=`, else its

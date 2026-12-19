@@ -27,6 +27,8 @@ struct Store {
     down: bool,
     /// The next put stores, then fails, and the store goes down.
     lose_answers: bool,
+    /// Gets of chunks so far.
+    chunk_gets: u64,
 }
 
 #[derive(Clone, Default)]
@@ -40,7 +42,11 @@ impl Env for Fake {
         self.0.borrow_mut().clock += ms;
     }
     async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, String> {
-        Ok(self.0.borrow().objects.get(key).cloned())
+        let mut s = self.0.borrow_mut();
+        if key.contains("/chunk/") {
+            s.chunk_gets += 1;
+        }
+        Ok(s.objects.get(key).cloned())
     }
     async fn put(&self, key: &str, body: &[u8], cond: Cond<'_>) -> Result<String, PutErr> {
         let mut s = self.0.borrow_mut();
@@ -138,7 +144,7 @@ fn a_batch_cannot_leave_its_transaction_or_its_database() {
 
 #[test]
 fn a_runaway_batch_or_a_full_database_ends_in_an_error() {
-    let mut db = Db::open(vec![], Limits { max_bytes: 256 << 10, steps_k: 1000 }).unwrap();
+    let mut db = Db::open(vec![], Limits { max_bytes: 256 << 10, steps_k: 1000, ..Limits::default() }).unwrap();
     let e = db.batch(&[q("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n")]).unwrap_err();
     assert!(e.contains("ran too long"), "{e}");
     db.batch(&[q("CREATE TABLE t (b BLOB)")]).unwrap();
@@ -181,7 +187,7 @@ fn replaying_the_groups_gives_the_database_byte_for_byte() {
         if round % 50 == 49 {
             db.batch(&[q("DELETE FROM t WHERE k % 2 = 0")]).unwrap();
         }
-        if let Some(g) = pages::take(db.file()) {
+        if let Some(g) = pages::take(db.file()).unwrap() {
             pages::apply(&mut replica, &g).unwrap();
         }
         assert_eq!(replica, db.image(), "round {round}");
@@ -199,7 +205,7 @@ fn replaying_the_groups_gives_the_database_byte_for_byte() {
 fn a_damaged_group_is_refused() {
     let mut db = Db::open(vec![], Limits::default()).unwrap();
     db.batch(&[q("CREATE TABLE t (x)")]).unwrap();
-    let g = pages::take(db.file()).unwrap();
+    let g = pages::take(db.file()).unwrap().unwrap();
     let mut b = Vec::new();
     assert!(pages::apply(&mut b, &g[..g.len() - 1]).is_err());
     assert!(pages::apply(&mut b, &[&g[..], b"x"].concat()).is_err());
@@ -393,4 +399,144 @@ content-length: 63
         }
         let _ = wire::parse_request(&b);
     }
+}
+
+#[test]
+fn a_database_many_times_its_cache_is_restored_from_its_table_and_read_as_needed() {
+    use dbshard::table::CHUNK;
+    let store = Fake::default();
+    // Chunks of 256 KiB, eight in memory (2 MiB): a database of some 6 MiB.
+    let small = Config { snap_every: 1000, limits: Limits { cache_bytes: 8 * CHUNK, ..Limits::default() }, ..Config::default() };
+    let mut a = Shelf::new("big", small.clone());
+    block_on(a.group(&store, 1, &[vec![q("CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB)")]], || true));
+    for i in 0..30 {
+        let g = block_on(a.group(&store, 1, &[vec![st("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 200) INSERT INTO t SELECT ? * 200 + x, randomblob(1008) FROM n", vec![Value::Int(i)])]], || true));
+        results(&g[0]);
+    }
+    // A checkpoint folds it all into the table.
+    assert!(block_on(a.snapshot_if_due(&store)).unwrap().is_none(), "not due yet");
+    let big = Config { snap_every: 1, ..small.clone() };
+    let mut a2 = Shelf::new("big", big);
+    let g = block_on(a2.group(&store, 2, &[vec![q("SELECT count(*), sum(length(v)) FROM t")]], || true));
+    assert_eq!(results(&g[0])[0].rows, vec![vec![Value::Int(6000), Value::Int(6000 * 1008)]], "restored from the log alone");
+    block_on(a2.group(&store, 2, &[vec![q("UPDATE t SET v = zeroblob(5) WHERE k = 7")]], || true));
+    let seq = block_on(a2.snapshot_if_due(&store)).unwrap().expect("a checkpoint");
+    let o = store.0.borrow().objects.clone();
+    let chunks = o.keys().filter(|k| k.starts_with("db/big/chunk/")).count();
+    assert!(chunks >= 20, "{chunks} chunks");
+    assert!(o.contains_key(&format!("db/big/snap/{seq:020}")));
+    let (changed, cached) = a2.memory().unwrap();
+    assert_eq!(changed, 0, "the changed pages folded");
+    assert!(cached <= 8 * CHUNK, "{cached} bytes cached");
+
+    // A new owner: the root and its leaf, then page 1's chunk; a lookup by
+    // key reads a few chunks; a scan reads them all, faulting forward.
+    let mut b = Shelf::new("big", small.clone());
+    let before = store.0.borrow().chunk_gets;
+    let g = block_on(b.group(&store, 3, &[vec![q("SELECT length(v) FROM t WHERE k = 4321")]], || true));
+    assert_eq!(results(&g[0])[0].rows, vec![vec![Value::Int(1008)]]);
+    let lookup = store.0.borrow().chunk_gets - before;
+    assert!(lookup <= 4, "a lookup by key read {lookup} chunks");
+    let g = block_on(b.group(&store, 3, &[vec![q("SELECT count(*), sum(length(v)) FROM t")]], || true));
+    assert_eq!(results(&g[0])[0].rows, vec![vec![Value::Int(6000), Value::Int(5999 * 1008 + 5)]]);
+    let g = block_on(b.group(&store, 3, &[vec![q("PRAGMA integrity_check")]], || true));
+    assert_eq!(results(&g[0])[0].rows, vec![vec![Value::Text("ok".into())]]);
+    let (_, cached) = b.memory().unwrap();
+    assert!(cached <= 8 * CHUNK, "{cached} bytes cached after the batches");
+    // Writes after the restore, and a damaged chunk named, not used.
+    block_on(b.group(&store, 3, &[vec![q("DELETE FROM t WHERE k > 3000")]], || true));
+    let g = block_on(b.group(&store, 3, &[vec![q("SELECT count(*) FROM t")]], || true));
+    assert_eq!(results(&g[0])[0].rows, vec![vec![Value::Int(3000)]]);
+    let k = o.keys().find(|k| k.starts_with("db/big/chunk/")).unwrap().clone();
+    store.0.borrow_mut().objects.get_mut(&k).unwrap().0[100] ^= 1;
+    let mut c = Shelf::new("big", small.clone());
+    let g = block_on(c.group(&store, 4, &[vec![q("SELECT count(*), sum(length(v)) FROM t")]], || true));
+    match &g[0] {
+        Answer::Retry(e) => assert!(e.contains(&k[13..]) || e.contains("SHA-256"), "{e}"),
+        // The damaged chunk was not one this read needs (a page freed by
+        // the delete): the answer is right.
+        Answer::Results(r) => assert_eq!(r[0].rows, vec![vec![Value::Int(3000), Value::Int(3000 * 1008)]]),
+        other => panic!("{other:?}"),
+    }
+    store.0.borrow_mut().objects.get_mut(&k).unwrap().0[100] ^= 1;
+    // With two chunks of cache a batch may hold eight (2 MiB): a scan of
+    // 3 MiB is given up, `retry`, rather than hold all of it.
+    let tiny = Config { limits: Limits { cache_bytes: 2 * CHUNK, ..Limits::default() }, ..small.clone() };
+    let mut t = Shelf::new("big", tiny);
+    let g = block_on(t.group(&store, 5, &[vec![q("SELECT count(*) FROM t WHERE length(v) > 0")]], || true));
+    match &g[0] {
+        Answer::Retry(e) => assert!(e.contains("more of the database"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(t.memory().unwrap().1 <= 2 * CHUNK);
+}
+
+/// A region in memory, which a test can damage.
+struct MemRegion(crate::vfs::Lock<Vec<u8>>);
+
+impl crate::disk::Region for MemRegion {
+    fn size(&self) -> u64 {
+        self.0.with(|v| v.len() as u64)
+    }
+    fn read(&self, off: u64, buf: &mut [u8]) -> bool {
+        self.0.with(|v| {
+            let o = off as usize;
+            buf.copy_from_slice(&v[o..o + buf.len()]);
+        });
+        true
+    }
+    fn write(&self, off: u64, buf: &[u8]) -> bool {
+        self.0.with(|v| v[off as usize..off as usize + buf.len()].copy_from_slice(buf));
+        true
+    }
+}
+
+#[test]
+fn the_disk_cache_serves_chunks_again_and_what_it_damages_is_fetched_from_the_store() {
+    use crate::disk::Disk;
+    use dbshard::table::CHUNK;
+    use std::sync::Arc;
+    let store = Fake::default();
+    let mk = || Config { snap_every: 1, limits: Limits { cache_bytes: 2 * CHUNK, ..Limits::default() }, ..Config::default() };
+    let mut a = Shelf::new("d", mk());
+    block_on(a.group(&store, 1, &[vec![q("CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB)")]], || true));
+    block_on(a.group(&store, 1, &[vec![q("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 3000) INSERT INTO t SELECT x, randomblob(1000) FROM n")]], || true));
+    block_on(a.snapshot_if_due(&store)).unwrap().expect("a checkpoint");
+    // A node with a disk of 64 slots: its first scan fetches every chunk
+    // from the store; after a restart (the disk's map kept, as a new
+    // database on the same node) none.
+    let disk = Arc::new(Disk::new(MemRegion(crate::vfs::Lock::new(vec![0u8; 64 * CHUNK]))));
+    let with = || Config { lower: Some(disk.clone()), ..mk() };
+    let scan = |s: &mut Shelf, epoch| {
+        let g = block_on(s.group(&store, epoch, &[vec![q("SELECT count(*), sum(length(v)) FROM t")]], || true));
+        assert_eq!(results(&g[0])[0].rows, vec![vec![Value::Int(3000), Value::Int(3_000_000)]]);
+    };
+    let mut b = Shelf::new("d", with());
+    let g0 = store.0.borrow().chunk_gets;
+    scan(&mut b, 2);
+    let first = store.0.borrow().chunk_gets - g0;
+    assert!(first >= 10, "{first} chunks from the store");
+    let (_, used, _, writes, _) = disk.counts();
+    assert!(used as u64 >= first && writes >= first, "{used} slots used");
+    let mut c = Shelf::new("d", with());
+    let g1 = store.0.borrow().chunk_gets;
+    scan(&mut c, 3);
+    assert_eq!(store.0.borrow().chunk_gets - g1, 0, "all from the disk");
+    // The disk damaged behind the node's back: those chunks come from the
+    // store again, and the answer is right.
+    if let Some(r) = disk_region(&disk) {
+        r.0.with(|v| {
+            for s in 0..64 {
+                v[s * CHUNK + 4096 + 7] ^= 0x55;
+            }
+        });
+    }
+    let mut d = Shelf::new("d", with());
+    let g2 = store.0.borrow().chunk_gets;
+    scan(&mut d, 4);
+    assert!(store.0.borrow().chunk_gets - g2 >= first - 1, "damaged chunks fetched again");
+}
+
+fn disk_region(d: &crate::disk::Disk<MemRegion>) -> Option<&MemRegion> {
+    Some(d.region())
 }

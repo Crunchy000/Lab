@@ -304,6 +304,29 @@ pub fn db_open() -> Result<u32, Errno> {
     Ok(fd)
 }
 
+/// The size of this task's raw disk region (`region=`), if it has one.
+pub fn region_size() -> Result<u64, Errno> {
+    let mut n: u64 = 0;
+    ok(unsafe { call(nr::REGION_SIZE, &[&mut n as *mut u64 as u64]) })?;
+    Ok(n)
+}
+
+/// Read `buf.len()` bytes (at most `nr::REGION_IO_MAX`) at `offset` of
+/// this task's raw disk region: the bytes read.
+pub fn region_read(offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+    let mut n: u64 = 0;
+    ok(unsafe { call(nr::REGION_READ, &[offset, buf.as_mut_ptr() as u64, buf.len() as u64, &mut n as *mut u64 as u64]) })?;
+    Ok(n as usize)
+}
+
+/// Write `buf` (at most `nr::REGION_IO_MAX` bytes) at `offset` of this
+/// task's raw disk region: the bytes written.
+pub fn region_write(offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+    let mut n: u64 = 0;
+    ok(unsafe { call(nr::REGION_WRITE, &[offset, buf.as_ptr() as u64, buf.len() as u64, &mut n as *mut u64 as u64]) })?;
+    Ok(n as usize)
+}
+
 /// The descriptor of this task's own TCP frames (`tcp=own`).
 pub fn net_open() -> Result<u32, Errno> {
     let mut fd: u32 = 0;

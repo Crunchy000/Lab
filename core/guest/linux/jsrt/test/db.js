@@ -13,6 +13,9 @@
 //   /many?n=N              N reads in a row: how many worked, the error
 //   /refused               BEGIN, PRAGMA writable_schema, ATTACH: refused
 //   /raw                   raw() with column names
+//   /fill?from=A&n=N       N rows of 1000 random bytes into big, keys A+1..A+N
+//   /big                   big's rows and their bytes (a scan of all of it)
+//   /bigget?k=K            one row of big by its key: its length
 //   /call?fn=F&path=P      call function F (call=) at path P: its status
 //                          and JSON
 //   /hello                 no database: {ok: true}
@@ -91,6 +94,22 @@ async function route(url, env) {
         }
       }
       return { ok: true, ...out };
+    }
+    case "/fill": {
+      await db.prepare("CREATE TABLE IF NOT EXISTS big (k INTEGER PRIMARY KEY, v BLOB)").run();
+      const r = await db
+        .prepare("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < ?2) INSERT INTO big SELECT ?1 + x, randomblob(1000) FROM n")
+        .bind(Number(p.get("from")), Number(p.get("n")))
+        .run();
+      return { ok: r.success, changes: r.meta.changes };
+    }
+    case "/big": {
+      const r = await db.prepare("SELECT count(*) AS n, sum(length(v)) AS bytes FROM big").first();
+      return { ok: true, n: r.n, bytes: r.bytes };
+    }
+    case "/bigget": {
+      const r = await db.prepare("SELECT length(v) AS len FROM big WHERE k = ?").bind(Number(p.get("k"))).first();
+      return { ok: true, len: r && r.len };
     }
     case "/call": {
       const r = await call(p.get("fn"), p.get("path"));

@@ -1,6 +1,6 @@
 //! `db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT[&region=R] node=NAME
 //! [health=8091] [lease_ms=10000] [idle_s=300] [snap_every=1000]
-//! [max_mib=64] [steps_k=100000] [peers=on|off] [addr=A.B.C.D:PORT]`
+//! [max_mib=64] [max_gib=10] [steps_k=100000] [peers=on|off] [addr=A.B.C.D:PORT]`
 //! (Cargo.toml): the machine's db task (`role=db`, `SQLSHARD.md`), a
 //! capability task.
 //!
@@ -35,6 +35,13 @@
 //!   batches that arrive meanwhile wait and form the next group. Each
 //!   database's groups are counted (`/status`) and told on the console at
 //!   most every 10 s.
+//! * **Pages, not images** (`dbshard::table`, `SQLSHARD.md`, "Databases
+//!   bigger than RAM"). A database is a page table in the store, restored
+//!   from its root and its leaves; SQLite's reads fault in chunks of 64
+//!   pages as it needs them (the batch runs again once they are here), up
+//!   to `max_mib=` of them kept in RAM, a database up to `max_gib=`. With
+//!   `region=` on its line the task also keeps chunks on the node's disk
+//!   (`db::disk`), each checked by its SHA-256 when read back.
 //! * **Health.** Its own TCP port (`health=`) answers `GET /health` 200,
 //!   `GET /db/NAME/health` 200 only while it serves database NAME, and
 //!   `GET /status` with every lease it knows of and the databases in
@@ -78,6 +85,8 @@ use caprt::exec::{self, Exec};
 use caprt::link::Link;
 use caprt::net::{self, Tcp};
 use caprt::rt::{self, now_us, wall_us, Global};
+use alloc::sync::Arc;
+use db::disk::{Disk, Region};
 use db::peer::{self, Channel, Key, Reply, Request, Side};
 use db::shelf::{self, Shelf};
 use db::sql::{Limits, Stmt};
@@ -254,8 +263,41 @@ impl core::fmt::Display for Tally {
 /// full). A group with an unknown outcome is told at once.
 const TELL_US: u64 = 10_000_000;
 
+/// This task's raw region of the node's disk (`region=`).
+struct CapRegion(u64);
+
+impl Region for CapRegion {
+    fn size(&self) -> u64 {
+        self.0
+    }
+    fn read(&self, off: u64, buf: &mut [u8]) -> bool {
+        let mut at = 0;
+        while at < buf.len() {
+            let end = buf.len().min(at + capabi::nr::REGION_IO_MAX as usize);
+            match capabi::region_read(off + at as u64, &mut buf[at..end]) {
+                Ok(n) if n > 0 => at += n,
+                _ => return false,
+            }
+        }
+        true
+    }
+    fn write(&self, off: u64, buf: &[u8]) -> bool {
+        let mut at = 0;
+        while at < buf.len() {
+            let end = buf.len().min(at + capabi::nr::REGION_IO_MAX as usize);
+            match capabi::region_write(off + at as u64, &buf[at..end]) {
+                Ok(n) if n > 0 => at += n,
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
 struct State {
     store: Store,
+    /// The disk cache of chunks, if this task has a region.
+    disk: Option<Arc<Disk<CapRegion>>>,
     held: RefCell<BTreeMap<String, Held>>,
     dbs: RefCell<BTreeMap<String, Entry>>,
     cfg: shelf::Config,
@@ -296,7 +338,7 @@ fn quit(s: &str) -> ! {
 
 fn main() {
     let mut url = None;
-    let (mut node, mut health, mut lease_ms, mut idle_s, mut snap_every, mut max_mib, mut steps_k) = (None, 8091u16, 10_000u64, 300u64, 1000u64, 64u64, 100_000u64);
+    let (mut node, mut health, mut lease_ms, mut idle_s, mut snap_every, mut max_mib, mut max_gib, mut steps_k) = (None, 8091u16, 10_000u64, 300u64, 1000u64, 64u64, 10u64, 100_000u64);
     let (mut peers, mut addr) = (true, None);
     for a in rt::args().iter().skip(1) {
         let num = |v: &str, lo: u64, hi: u64| v.parse::<u64>().ok().filter(|n| (lo..=hi).contains(n)).unwrap_or_else(|| quit(&format!("{a}: out of range ({lo} to {hi})")));
@@ -308,12 +350,13 @@ fn main() {
             Some(("idle_s", v)) => idle_s = num(v, 1, 86_400),
             Some(("snap_every", v)) => snap_every = num(v, 1, 1_000_000),
             Some(("max_mib", v)) => max_mib = num(v, 1, 4096),
+            Some(("max_gib", v)) => max_gib = num(v, 1, 64),
             Some(("steps_k", v)) => steps_k = num(v, 1, 1 << 40),
             Some(("peers", "on")) => peers = true,
             Some(("peers", "off")) => peers = false,
             Some(("addr", v)) if lease::is_addr(v) => addr = Some(v.to_string()),
             Some(("role", "db")) => {}
-            _ => quit(&format!("{a}: not a word it takes (s3://... node=NAME [health=] [lease_ms=] [idle_s=] [snap_every=] [max_mib=] [steps_k=] [peers=on|off] [addr=A.B.C.D:PORT])")),
+            _ => quit(&format!("{a}: not a word it takes (s3://... node=NAME [health=] [lease_ms=] [idle_s=] [snap_every=] [max_mib=] [max_gib=] [steps_k=] [peers=on|off] [addr=A.B.C.D:PORT])")),
         }
     }
     let url = url.unwrap_or_else(|| quit("give the store, s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT"));
@@ -344,9 +387,23 @@ fn main() {
         Some(a) => say(&format!("batches from other nodes at {a}, and to the node that holds a database")),
         None => say("no batches to or from other nodes (peers=off)"),
     }
-    let cfg = shelf::Config { log: dbshard::log::Config::default(), limits: Limits { max_bytes: max_mib << 20, steps_k }, snap_every };
+    let disk = match capabi::region_size() {
+        Ok(n) if n >= dbshard::table::CHUNK as u64 => {
+            let d = Arc::new(Disk::new(CapRegion(n)));
+            say(&format!("a disk cache of {} chunks of 256 KiB ({} MiB, region=), under {max_mib} MiB of each database's in memory", d.counts().0, n >> 20));
+            Some(d)
+        }
+        _ => {
+            say(&format!("no disk cache (no region=): {max_mib} MiB of each database's chunks in memory"));
+            None
+        }
+    };
+    let lower = disk.clone().map(|d| d as Arc<dyn dbshard::table::Lower>);
+    let cfg = shelf::Config { log: dbshard::log::Config::default(), limits: Limits { max_bytes: max_gib << 30, steps_k, cache_bytes: (max_mib as usize) << 20 }, snap_every, lower };
     let st = Rc::new(State {
-        store: Store { s3, max_get: ((max_mib as usize) << 20) + (1 << 20) },
+        // A record, or a snapshot from before page tables (at most 64 MiB).
+        store: Store { s3, max_get: ((max_mib.max(64) as usize) << 20) + (1 << 20) },
+        disk,
         held: RefCell::new(BTreeMap::new()),
         dbs: RefCell::new(BTreeMap::new()),
         cfg,
@@ -680,7 +737,7 @@ async fn run_batch(st: &Rc<State>, name: &str, batch: Vec<Stmt>) -> Answer {
     let reply = Rc::new(Slot::default());
     {
         let mut dbs = st.dbs.borrow_mut();
-        let e = dbs.entry(name.to_string()).or_insert_with(|| Entry { shelf: Some(Shelf::new(name, st.cfg)), queue: Vec::new(), running: false, tally: Tally::default(), told: (Tally::default(), now_us()) });
+        let e = dbs.entry(name.to_string()).or_insert_with(|| Entry { shelf: Some(Shelf::new(name, st.cfg.clone())), queue: Vec::new(), running: false, tally: Tally::default(), told: (Tally::default(), now_us()) });
         e.queue.push(Waiting { batch, reply: reply.clone() });
         if !e.running {
             e.running = true;
@@ -749,9 +806,14 @@ async fn worker(st: Rc<State>, name: String) {
         for (w, a) in waiting.iter().zip(answers) {
             w.reply.give(a);
         }
+        let (changed, _) = shelf.memory().unwrap_or((0, 0));
+        let t0 = now_us();
         match shelf.snapshot_if_due(&st.store).await {
-            Ok(true) => say(&format!("{name}: a snapshot at record {}", shelf.last().unwrap_or(0))),
-            Ok(false) => {}
+            Ok(Some(seq)) => {
+                let (_, cached) = shelf.memory().unwrap_or((0, 0));
+                say(&format!("{name}: a snapshot at record {seq}: {} KiB of changed pages folded into its table in {} ms; {} KiB of it cached", changed >> 10, (now_us() - t0) / 1000, cached >> 10));
+            }
+            Ok(None) => {}
             Err(e) => say(&format!("{name}: a snapshot: {e}")),
         }
         st.dbs.borrow_mut().get_mut(&name).unwrap().shelf = Some(shelf);
@@ -1061,6 +1123,10 @@ async fn health_check(st: Rc<State>, tcp: Tcp) {
         ("200 OK", String::from("up\n"))
     } else if path == "/status" {
         let mut s = String::new();
+        if let Some(d) = &st.disk {
+            let (slots, used, reads, writes, failed) = d.counts();
+            s.push_str(&format!("disk cache: {used} of {slots} slots of 256 KiB in use; {reads} chunks read, {writes} written, {failed} calls failed\n"));
+        }
         for h in st.held.borrow().values() {
             s.push_str("lease ");
             s.push_str(&h.status);
@@ -1074,7 +1140,8 @@ async fn health_check(st: Rc<State>, tcp: Tcp) {
             s.push('\n');
         }
         for (n, e) in st.dbs.borrow().iter() {
-            s.push_str(&format!("db {n}: {}, {} waiting, {}\n", if e.shelf.as_ref().is_none_or(|x| x.is_open()) { "in memory" } else { "not loaded" }, e.queue.len(), e.tally));
+            let mem = e.shelf.as_ref().and_then(|x| x.memory()).map_or(String::new(), |(changed, cached)| format!("; {} KiB of pages changed since its table, {} KiB of its chunks cached", changed >> 10, cached >> 10));
+            s.push_str(&format!("db {n}: {}, {} waiting, {}{mem}\n", if e.shelf.as_ref().is_none_or(|x| x.is_open()) { "in memory" } else { "not loaded" }, e.queue.len(), e.tally));
         }
         ("200 OK", s)
     } else {
