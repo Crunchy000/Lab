@@ -711,13 +711,20 @@ call("orders", "/v1", "POST", body={"item": 7})
   client sends, so a field naming the caller could be forged by anyone
   who can reach the function from the internet.
 
-**Across nodes (to come, with `SQLSHARD.md`).** Every node serves every
-registry tenant, so a call goes to the callee's layer on the caller's own
-node and never leaves it. A callee's database calls already reach its
-database's owner from any node (below, "From any node"). The egress task
-will route a call to a function whose database another node holds to that
-node, at the address in its lease, retrying the db task's 503 as it does
-AGAIN here, so the caller still names only the function.
+**Across nodes.** Every node serves every registry tenant, so a call goes
+to the callee's layer on the caller's own node, unless the callee has a
+database (`db` on its line) that another node holds: then it runs there
+(`SQLSHARD.md`, "Calls between functions"). The core's tag on such a
+call ends with ` db`; the egress task asks its node's db task where that
+database is (`db_where=`, a link to the db task's second listener), and
+sends the call to the owner's gateway as `CALLEE.DOMAIN` (`call_url=`, at
+the lease's address with the gateway's port, or `call_map=`'s), or runs
+it here if that node cannot be reached. The caller still names only the
+function. `guest/dbcalls.sh` checks it on two nodes: a call to a function
+whose database the other node holds sent there, the first one (before
+this node had read that lease) run here with its batch sent to the
+owner, and calls to functions without a database or whose database no
+one holds run where they were made.
 
 `guest/calls.sh` checks it all from JS and from Python tenants: calls
 answered as the callee saw them, the first while the callee's layer was

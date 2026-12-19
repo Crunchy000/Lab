@@ -1,5 +1,6 @@
 //! `egress [dns=IP:PORT] [allow=IP:PORT,...] [deny=CIDR,...] [ca=PATH]
-//! [max_mib=N] [req_mib=N] [call_max=N]` (Cargo.toml): the machine's egress
+//! [max_mib=N] [req_mib=N] [call_max=N] [db_where=LINK
+//! call_url=http[s]://DOMAIN[:PORT] [call_map=ADDR>ADDR,...]]` (Cargo.toml): the machine's egress
 //! task (`role=egress`, `CAPABI.md`, "Outgoing requests" and "Calls
 //! between functions"), a capability task.
 //!
@@ -29,6 +30,19 @@
 //! a byte, up to `CALL_TRIES` in all. At most `call_max=` (default
 //! `CALL_MAX_TENANT`) calls of one tenant are under way at once, which also
 //! bounds a chain of calls (each step holds a run while it waits).
+//!
+//! A call to a function with a database (the core's tag ends with `db`)
+//! runs on the node that holds that database's lease (`SQLSHARD.md`,
+//! "Calls between functions"). The egress task asks its own node's db
+//! task (`db_where=`: the link to the db task's second listener) where the
+//! database is: here, or no one's (or the db task cannot say), and the
+//! call runs here, as any other; another node's, and it goes to that
+//! node's gateway as `CALLEE.DOMAIN` (`call_url=`), at the address in the
+//! lease with `call_url=`'s port, or the one `call_map=` gives for it
+//! (`DBADDR>GATEWAY`: for addresses that differ, as behind NAT); `allow=`
+//! and `out=` must let it reach those. A call that could not reach that
+//! node (no connection, nothing sent) runs here after all: the db task
+//! there sends its database's batches to the owner.
 //!
 //! The origin is the internet: everything it sends is parsed by
 //! `fetchproto` (fuzzed), and every wait has a deadline. A function's
@@ -94,7 +108,37 @@ struct Cfg {
     max_req: usize,
     /// Calls under way at once for one tenant (`call_max=`).
     call_max: usize,
+    /// Where a call to a function whose database another node holds goes
+    /// (`db_where=`, `call_url=`, `call_map=`).
+    owners: Option<Owners>,
     tls: Arc<rustls::ClientConfig>,
+}
+
+struct Owners {
+    /// The link to the db task's second listener.
+    link: String,
+    https: bool,
+    domain: String,
+    port: u16,
+    explicit_port: bool,
+    /// A db task's address (as in its lease) and its node's gateway.
+    map: Vec<(([u8; 4], u16), ([u8; 4], u16))>,
+}
+
+/// `http[s]://DOMAIN[:PORT]`: (https, domain, port, port given).
+fn call_url(v: &str) -> Option<(bool, String, u16, bool)> {
+    let (https, rest) = match (v.strip_prefix("https://"), v.strip_prefix("http://")) {
+        (Some(r), _) => (true, r),
+        (None, Some(r)) => (false, r),
+        _ => return None,
+    };
+    let rest = rest.trim_end_matches('/');
+    let (d, port, explicit) = match rest.rsplit_once(':') {
+        Some((d, p)) => (d, p.parse::<u16>().ok().filter(|&p| p > 0)?, true),
+        None => (rest, if https { 443 } else { 80 }, false),
+    };
+    let ok = !d.is_empty() && d.len() <= 200 && d.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') && !l.starts_with('-') && !l.ends_with('-'));
+    ok.then(|| (https, String::from(d), port, explicit))
 }
 
 /// Links taken from the listener, for the main loop to start a task on.
@@ -157,9 +201,10 @@ fn main() {
     let mut max_mib = 32u64;
     let mut req_mib = 8usize;
     let mut call_max = CALL_MAX_TENANT;
+    let (mut db_where, mut c_url, mut c_map) = (None, None, Vec::new());
     for a in args.iter().skip(1) {
         let bad = || -> ! {
-            rt::print(format!("egress: {a}: not a word it takes (dns=IP:PORT allow=IP:PORT,... deny=CIDR,... ca=PATH max_mib=N req_mib=N call_max=N)\n").as_bytes());
+            rt::print(format!("egress: {a}: not a word it takes (dns=IP:PORT allow=IP:PORT,... deny=CIDR,... ca=PATH max_mib=N req_mib=N call_max=N db_where=LINK call_url=http[s]://DOMAIN[:PORT] call_map=IP:PORT>IP:PORT,...)\n").as_bytes());
             capabi::proc_exit(2)
         };
         if let Some(v) = a.strip_prefix("dns=") {
@@ -180,12 +225,29 @@ fn main() {
             req_mib = v.parse().unwrap_or_else(|_| bad());
         } else if let Some(v) = a.strip_prefix("call_max=") {
             call_max = v.parse().ok().filter(|&n| n > 0).unwrap_or_else(|| bad());
-        } else if a == "role=egress" || a.starts_with("link=@") {
+        } else if let Some(v) = a.strip_prefix("db_where=") {
+            db_where = Some(String::from(v));
+        } else if let Some(v) = a.strip_prefix("call_url=") {
+            c_url = Some(call_url(v).unwrap_or_else(|| bad()));
+        } else if let Some(v) = a.strip_prefix("call_map=") {
+            for x in v.split(',') {
+                let (d, g) = x.split_once('>').unwrap_or_else(|| bad());
+                c_map.push((ip_port(d).unwrap_or_else(|| bad()), ip_port(g).unwrap_or_else(|| bad())));
+            }
+        } else if a == "role=egress" || a.starts_with("link=") {
             // The core's (links_setup), and so on its argv too.
         } else if a.contains('=') {
             bad();
         }
     }
+    let owners = match (db_where, c_url) {
+        (Some(link), Some((https, domain, port, explicit_port))) => Some(Owners { link, https, domain, port, explicit_port, map: c_map }),
+        (None, None) if c_map.is_empty() => None,
+        _ => {
+            rt::print(b"egress: db_where= and call_url= go together (and call_map= only with them)\n");
+            capabi::proc_exit(2)
+        }
+    };
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut extra = 0;
@@ -221,7 +283,7 @@ fn main() {
         capabi::proc_exit(2);
     }
     let (ip, prefix, _, _) = capabi::net_info(netfd).unwrap_or(([0; 4], 32, [0; 4], [0; 6]));
-    let cfg = Rc::new(Cfg { dns, allow, deny, own: (u32::from_be_bytes(ip), prefix), max_body: max_mib << 20, max_req: req_mib << 20, call_max, tls: Arc::new(tls) });
+    let cfg = Rc::new(Cfg { dns, allow, deny, own: (u32::from_be_bytes(ip), prefix), max_body: max_mib << 20, max_req: req_mib << 20, call_max, owners, tls: Arc::new(tls) });
     rt::print(
         format!(
             "egress: taking outgoing requests and calls on its listener; DNS {}; public addresses and {} allowed; {} denied ranges; {} Mozilla roots and {extra} of its own; at most {max_mib} MiB an answer; {call_max} calls of a tenant at once\n",
@@ -232,6 +294,18 @@ fn main() {
         )
         .as_bytes(),
     );
+    if let Some(o) = &cfg.owners {
+        rt::print(
+            format!(
+                "egress: a call to a function whose database another node holds goes to {}://CALLEE.{} at that node (asking {} where each database is; {} addresses mapped)\n",
+                if o.https { "https" } else { "http" },
+                o.domain,
+                o.link,
+                o.map.len()
+            )
+            .as_bytes(),
+        );
+    }
     let mut ex = Exec::new();
     ex.spawn(async {
         loop {
@@ -369,7 +443,7 @@ async fn serve(cfg: Rc<Cfg>, link: Link) {
     };
     drop(inb);
     if let Some(callee) = &who.callee {
-        serve_call(&cfg, &link, tenant, name, callee, &req, t0, until).await;
+        serve_call(&cfg, &link, tenant, name, callee, who.db, &req, t0, until).await;
         return;
     }
     let what = format!("{} {}://{}", req.method, if req.url.https { "https" } else { "http" }, req.url.authority());
@@ -629,6 +703,64 @@ async fn relay(cfg: &Cfg, up: &mut Up, req: &fetchproto::Request, link: &Link, u
     Ok((head.status, total))
 }
 
+/// Where database `name` is, as this node's db task says: `here EPOCH`,
+/// `other NODE ADDR` or `nobody`; `None` if it could not be asked.
+async fn db_where(o: &Owners, name: &str) -> Option<String> {
+    let link = Link::connect(&o.link).ok()?;
+    let until = now_us() + 2_000_000;
+    exec::deadline(until, link.write_all(format!("DB {name}\n").as_bytes())).await?.ok()?;
+    let mut inb = Vec::new();
+    let mut b = [0u8; 128];
+    loop {
+        if let Some(i) = inb.iter().position(|&c| c == b'\n') {
+            return core::str::from_utf8(&inb[..i]).ok().map(String::from);
+        }
+        match exec::deadline(until, link.read(&mut b)).await? {
+            Ok(k) if k > 0 && inb.len() < 256 => inb.extend_from_slice(&b[..k]),
+            _ => return None,
+        }
+    }
+}
+
+/// The gateway of the node whose db task is at `db` (its lease's
+/// `addr=`): `call_map=`'s, else that address with `call_url=`'s port.
+fn gateway(o: &Owners, db: ([u8; 4], u16)) -> ([u8; 4], u16) {
+    o.map.iter().find(|(d, _)| *d == db).map_or((db.0, o.port), |(_, g)| *g)
+}
+
+/// A call to `callee`, whose database the node with the gateway at `at`
+/// holds: sent there once as `CALLEE.DOMAIN`, its answer streamed back as
+/// `call`'s. `tries` stays 0 while nothing was sent (no connection, or no
+/// handshake), so the caller can run it here instead.
+#[allow(clippy::too_many_arguments)]
+async fn forward(cfg: &Cfg, o: &Owners, req: &fetchproto::Request, callee: &str, at: ([u8; 4], u16), link: &Link, until: u64, sent_head: &mut bool, tries: &mut u32) -> Result<(u16, u64), &'static str> {
+    let mut to = req.clone();
+    to.url.host = Host::Name(format!("{callee}.{}", o.domain));
+    to.url.https = o.https;
+    to.url.port = o.port;
+    to.url.explicit_port = o.explicit_port;
+    let (addr, port) = at;
+    if !may_reach(cfg, addr, port) {
+        return Err(code::DESTINATION_IP_PROHIBITED);
+    }
+    let by = until.min(now_us() + CONNECT_S * 1_000_000);
+    let tcp = connect(addr, port, by).await?;
+    let mut up = if o.https {
+        let Host::Name(name) = &to.url.host else { return Err(code::HTTP_REQUEST_URI_INVALID) };
+        let sn = rustls::pki_types::ServerName::try_from(name.clone()).map_err(|_| code::HTTP_REQUEST_URI_INVALID)?;
+        Up::Conn(Conn::tls(tcp, cfg.tls.clone(), sn)?)
+    } else {
+        Up::Conn(Conn::Plain(tcp))
+    };
+    match exec::deadline(by, up.handshake()).await {
+        Some(r) => r?,
+        None => return Err(code::CONNECTION_TIMEOUT),
+    }
+    *tries += 1;
+    exec::deadline(until, up.write_all(&fetchproto::upstream(&to))).await.ok_or(code::HTTP_RESPONSE_TIMEOUT)??;
+    relay(cfg, &mut up, req, link, until, sent_head).await
+}
+
 /// RFC 9110's idempotent methods: sent twice, the same as once.
 fn idempotent(method: &str) -> bool {
     ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"].iter().any(|m| m.eq_ignore_ascii_case(method))
@@ -696,7 +828,7 @@ async fn call(cfg: &Cfg, req: &fetchproto::Request, callee: &str, link: &Link, t
 /// A call from tenant `tenant`'s function `name` to its function `callee`
 /// (the core's tag says both, and that `name` may call `callee`).
 #[allow(clippy::too_many_arguments)]
-async fn serve_call(cfg: &Cfg, link: &Link, tenant: u8, name: &str, callee: &str, req: &fetchproto::Request, t0: u64, until: u64) {
+async fn serve_call(cfg: &Cfg, link: &Link, tenant: u8, name: &str, callee: &str, db: bool, req: &fetchproto::Request, t0: u64, until: u64) {
     let what = format!("call {callee}: {}", req.method);
     let Some(_slot) = Slot::take_call(tenant, cfg.call_max) else {
         rt::print(format!("egress: tenant {tenant} {name}: {what}: {} ({} calls of the tenant under way)\n", code::CONNECTION_LIMIT_REACHED, cfg.call_max).as_bytes());
@@ -705,15 +837,41 @@ async fn serve_call(cfg: &Cfg, link: &Link, tenant: u8, name: &str, callee: &str
     };
     let mut sent_head = false;
     let mut tries = 0u32;
-    let r = call(cfg, req, callee, link, t0, until, &mut sent_head, &mut tries).await;
+    // A callee with a database runs where its lease is held.
+    let mut via = String::new();
+    let mut r = None;
+    if let (true, Some(o)) = (db, &cfg.owners) {
+        match db_where(o, callee).await {
+            Some(w) if w.starts_with("other ") => {
+                let mut it = w[6..].split(' ');
+                let node = it.next().unwrap_or("?");
+                match it.next().and_then(ip_port).map(|a| gateway(o, a)) {
+                    Some(at) => match forward(cfg, o, req, callee, at, link, until, &mut sent_head, &mut tries).await {
+                        Err(c) if !sent_head && tries == 0 => via = format!(" ({callee}'s database on {node}, which it could not reach: {c}; run here)"),
+                        x => {
+                            via = format!(" ({callee}'s database on {node}, sent there)");
+                            r = Some(x);
+                        }
+                    },
+                    None => via = format!(" ({callee}'s database on {node}, whose lease has no address; run here)"),
+                }
+            }
+            Some(_) => {}
+            None => via = format!(" ({callee}'s database: the db task did not say where; run here)"),
+        }
+    }
+    let r = match r {
+        Some(r) => r,
+        None => call(cfg, req, callee, link, t0, until, &mut sent_head, &mut tries).await,
+    };
     let ms = (now_us() - t0) / 1000;
     let again = if tries > 1 { format!(", sent {tries} times") } else { String::new() };
     match r {
         Ok((status, n)) => {
-            rt::print(format!("egress: tenant {tenant} {name}: {what} -> {status}, {n} bytes in {ms} ms{again}\n").as_bytes());
+            rt::print(format!("egress: tenant {tenant} {name}: {what} -> {status}, {n} bytes in {ms} ms{again}{via}\n").as_bytes());
         }
         Err(c) => {
-            rt::print(format!("egress: tenant {tenant} {name}: {what} -> {c} after {ms} ms{again}\n").as_bytes());
+            rt::print(format!("egress: tenant {tenant} {name}: {what} -> {c} after {ms} ms{again}{via}\n").as_bytes());
             if !sent_head {
                 let _ = link.write_all(&fetchproto::err_line(c)).await;
             }

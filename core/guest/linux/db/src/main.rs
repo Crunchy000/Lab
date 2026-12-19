@@ -47,6 +47,15 @@
 //!   `GET /status` with every lease it knows of and the databases in
 //!   memory, with their groups so far. Other nodes' links (`LAB-PEER/1
 //!   ...`) come to this port too.
+//! * **Where a database is.** On its second listener, if it has one (a
+//!   second `listen=`, which the egress task reaches by `link=`), a link
+//!   carries one question, `DB NAME`, and its answer: `here EPOCH`, `other
+//!   NODE ADDR` (another node holds its lease as this node last read it,
+//!   `Lease::elsewhere`; `ADDR` the one in its lease, or `-`) or `nobody`
+//!   (no lease, one that ran out, or one this node has not read: it reads
+//!   a lease only for a database request, not for this question). The
+//!   egress task sends a call to a function whose database another node
+//!   holds to that node (`SQLSHARD.md`, "Calls between functions").
 //!
 //! The store's keys come from `AWS_ACCESS_KEY_ID` and
 //! `AWS_SECRET_ACCESS_KEY` (an `env=` file under its own `/secrets/T/`),
@@ -88,6 +97,9 @@ use s3cap::s3::{self, S3};
 
 /// The listener for the runs' links, the first descriptor after stdio.
 const LISTENER: u32 = 3;
+/// Its second listener, if the core gave it one (a second `listen=`):
+/// where a database is, asked by the egress task (`link=` to it).
+const WHERE: u32 = 4;
 /// The largest batch a run may send.
 const MAX_REQUEST: usize = 4 << 20;
 /// How long a run has to send its batch.
@@ -313,6 +325,7 @@ struct PeerConn {
 }
 
 static NEW_LINKS: Global<Vec<Link>> = Global::new(Vec::new());
+static WHERE_LINKS: Global<Vec<Link>> = Global::new(Vec::new());
 
 fn say(s: &str) {
     rt::print(format!("db: {s}\n").as_bytes());
@@ -418,6 +431,19 @@ fn main() {
             }
         }
     });
+    ex.spawn(async {
+        loop {
+            match Link::accept(WHERE).await {
+                Ok(l) => WHERE_LINKS.with(|q| q.push(l)),
+                // No second listener: no one asks.
+                Err(capabi::nr::EBADF | capabi::nr::ENOTSOCK | capabi::nr::ENOTCAPABLE) => return,
+                Err(e) => {
+                    say(&format!("accept (where): {}", rt::errno_name(e)));
+                    exec::sleep_until(now_us() + 100_000).await;
+                }
+            }
+        }
+    });
     let mut take = true;
     loop {
         for h in net::with(|n| n.drive(take)) {
@@ -426,7 +452,11 @@ fn main() {
         let ran = ex.run();
         let links: Vec<Link> = NEW_LINKS.with(core::mem::take);
         let names: Vec<String> = core::mem::take(&mut *st.start.borrow_mut());
-        let started = !links.is_empty() || !names.is_empty();
+        let asks: Vec<Link> = WHERE_LINKS.with(core::mem::take);
+        let started = !links.is_empty() || !names.is_empty() || !asks.is_empty();
+        for l in asks {
+            ex.spawn(answer_where(st.clone(), l));
+        }
         for l in links {
             ex.spawn(serve(st.clone(), l));
         }
@@ -1018,6 +1048,39 @@ async fn owner_batch(st: &Rc<State>, req: Request) -> Reply {
         a @ Answer::Retry(_) => Reply::Retry(wire::http_answer(&a)),
         a => Reply::Answer(wire::http_answer(&a)),
     }
+}
+
+/// One question on the second listener: `DB NAME\n`, answered with one
+/// line (the module's comment). Only reads what the lease loop left: it
+/// adds no database to those this node knows of.
+async fn answer_where(st: Rc<State>, link: Link) {
+    let until = now_us() + 2_000_000;
+    let mut inb: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 128];
+    let name = loop {
+        if let Some(i) = inb.iter().position(|&c| c == b'\n') {
+            break core::str::from_utf8(&inb[..i]).ok().and_then(|l| l.strip_prefix("DB ")).map(String::from);
+        }
+        if inb.len() > 80 {
+            break None;
+        }
+        match exec::deadline(until, link.read(&mut buf)).await {
+            Some(Ok(k)) if k > 0 => inb.extend_from_slice(&buf[..k]),
+            _ => return,
+        }
+    };
+    let line = match name {
+        Some(n) => match serving(&st, &n) {
+            Some(e) => format!("here {e}\n"),
+            None => match st.held.borrow().get(&n).and_then(|h| h.elsewhere.clone()) {
+                Some(o) => format!("other {} {}\n", o.node, o.addr.as_deref().unwrap_or("-")),
+                None => String::from("nobody\n"),
+            },
+        },
+        None => String::from("nobody\n"),
+    };
+    let _ = link.write_all(line.as_bytes()).await;
+    link.shutdown();
 }
 
 /// `GET /health`, `GET /db/NAME/health` and `GET /status` on the health

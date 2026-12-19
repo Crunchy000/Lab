@@ -10,8 +10,12 @@ fn done(b: &[u8]) -> Request {
 
 #[test]
 fn tags() {
-    assert_eq!(tag(b"LAB-FETCH/1 20 alpha\nGET"), Some(Ok(Tag { tenant: 20, name: String::from("alpha"), callee: None, len: 21 })));
-    assert_eq!(tag(b"LAB-CALL/1 20 alpha beta\nGET"), Some(Ok(Tag { tenant: 20, name: String::from("alpha"), callee: Some(String::from("beta")), len: 25 })));
+    assert_eq!(tag(b"LAB-FETCH/1 20 alpha\nGET"), Some(Ok(Tag { tenant: 20, name: String::from("alpha"), callee: None, db: false, len: 21 })));
+    assert_eq!(tag(b"LAB-CALL/1 20 alpha beta\nGET"), Some(Ok(Tag { tenant: 20, name: String::from("alpha"), callee: Some(String::from("beta")), db: false, len: 25 })));
+    assert_eq!(tag(b"LAB-CALL/1 20 alpha beta db\nGET"), Some(Ok(Tag { tenant: 20, name: String::from("alpha"), callee: Some(String::from("beta")), db: true, len: 28 })));
+    for bad in [&b"LAB-CALL/1 20 alpha beta db db\n"[..], b"LAB-CALL/1 20 alpha beta DB\n", b"LAB-CALL/1 20 alpha beta \n", b"LAB-CALL/1 20 alpha beta 7\n", b"LAB-FETCH/1 20 alpha db\n"] {
+        assert_eq!(tag(bad), Some(Err(())), "{}", String::from_utf8_lossy(bad));
+    }
     assert_eq!(tag(b"LAB-CALL/1 20 alpha\n"), Some(Err(())));
     assert_eq!(tag(b"LAB-CALL/1 20 alpha beta gamma\n"), Some(Err(())));
     assert_eq!(tag(b"LAB-FETCH/1 20 alpha beta\n"), Some(Err(())));

@@ -16,6 +16,9 @@
 //   /fill?from=A&n=N       N rows of 1000 random bytes into big, keys A+1..A+N
 //   /big                   big's rows and their bytes (a scan of all of it)
 //   /bigget?k=K            one row of big by its key: its length
+//   /call?fn=F&path=P      call function F (call=) at path P: its status
+//                          and JSON
+//   /hello                 no database: {ok: true}
 //
 // A call that fails answers {ok: false, error, kind}.
 const D = (env) => env.DB;
@@ -108,6 +111,12 @@ async function route(url, env) {
       const r = await db.prepare("SELECT length(v) AS len FROM big WHERE k = ?").bind(Number(p.get("k"))).first();
       return { ok: true, len: r && r.len };
     }
+    case "/call": {
+      const r = await call(p.get("fn"), p.get("path"));
+      return { ok: true, status: r.status, body: await r.json() };
+    }
+    case "/hello":
+      return { ok: true, hello: "from a function without a database" };
     case "/raw": {
       const r = await db.prepare("SELECT k, v FROM kv WHERE k IN ('a', 'b') ORDER BY k").raw({ columnNames: true });
       return { ok: true, raw: r };
