@@ -15,7 +15,7 @@ use std::task::{Context, Poll, Waker};
 use std::vec::Vec;
 use std::{format, vec};
 
-use crate::lease::{self, Body, Lease};
+use crate::lease::{self, Body, Claim, Lease};
 use crate::log::{self, Error, Log};
 use crate::rec::{key_seq, log_key, snap_key, Kind, Record, Snapshot};
 use crate::{Cond, Env, PutErr};
@@ -388,6 +388,121 @@ fn a_released_lease_is_taken_at_once() {
     assert_eq!(b.serving(4_000), Some(2));
 }
 
+/// The owner's run is gone, and this node knows it: another db task
+/// answered at its address (`owner_gone`), or the lease names this node's
+/// own address but an earlier run. The lease is taken at once, not a lease
+/// later; told about another node than the lease's, or with no proof, the
+/// whole lease is waited out.
+#[test]
+fn a_lease_whose_owner_is_provably_gone_is_taken_at_once() {
+    let w: W = Rc::new(RefCell::new(World::new(5)));
+    let (ea, eb) = (NodeEnv::new(&w, 0), NodeEnv::new(&w, 1));
+    let mut a = Lease::new("app", "a-1", cfg()).with_addr(Some("10.0.0.1:8091".into()));
+    let mut b = Lease::new("app", "b-1", cfg()).with_addr(Some("10.0.0.2:8091".into()));
+    step(&w, &ea, &mut a, 1_000, true);
+    // B reads it at 2 000: A's.
+    b.wake();
+    step(&w, &eb, &mut b, 2_000, true);
+    assert_eq!(b.elsewhere().map(|o| o.node), Some("a-1".into()));
+    // Told that another run than the lease's is gone: nothing changes.
+    b.owner_gone("a-0");
+    b.owner_gone("b-1");
+    step(&w, &eb, &mut b, 2_100, true);
+    assert_eq!(b.serving(2_100), None, "{}", b.status(2_100));
+    assert_eq!(b.elsewhere().map(|o| o.node), Some("a-1".into()));
+    // A stops at 2 000; a new run of it answers at its address at 2 500.
+    b.owner_gone("a-1");
+    assert_eq!(b.elsewhere(), None, "a gone owner is no one to send batches to");
+    step(&w, &eb, &mut b, 2_500, true);
+    assert_eq!(b.serving(2_500), Some(2), "taken at once: {}", b.status(2_500));
+
+    // B stops; its machine's next run, at the same address, takes the
+    // lease at once: the lease names its address and not it.
+    let mut b2 = Lease::new("app", "b-2", cfg()).with_addr(Some("10.0.0.2:8091".into()));
+    b2.wake();
+    step(&w, &eb, &mut b2, 3_000, true);
+    assert_eq!(b2.serving(3_000), Some(3), "{}", b2.status(3_000));
+    // C, elsewhere, with no proof: it waits the lease out.
+    let ec = NodeEnv::new(&w, 2);
+    let mut c = Lease::new("app", "c-1", cfg()).with_addr(Some("10.0.0.3:8091".into()));
+    let mut took = None;
+    for t in (3_100..30_000).step_by(100) {
+        step(&w, &ec, &mut c, t, true);
+        if c.serving(t).is_some() {
+            took = Some(t);
+            break;
+        }
+    }
+    let took = took.unwrap();
+    assert!(took >= 3_100 + 9_000 && took >= b2.valid_until().unwrap(), "C took it at {took}");
+}
+
+/// One node warms up: of the nodes waiting for a lease to run out, the one
+/// whose claim stored (`db/NAME/next`) warms, and takes it when it runs out;
+/// the others give it one more lease. At the next takeover the claim, for an
+/// older epoch, is replaced.
+#[test]
+fn one_waiting_node_warms_up_and_goes_first() {
+    let w: W = Rc::new(RefCell::new(World::new(6)));
+    let (ea, eb, ec) = (NodeEnv::new(&w, 0), NodeEnv::new(&w, 1), NodeEnv::new(&w, 2));
+    let mut a = Lease::new("app", "a", cfg());
+    let mut b = Lease::new("app", "b", cfg());
+    let mut c = Lease::new("app", "c", cfg());
+    step(&w, &ea, &mut a, 1_000, true);
+    // A stops. B, then C, want it from 2 000.
+    let (mut tb, mut tc) = (None, None);
+    for t in (2_000..40_000).step_by(100) {
+        step(&w, &eb, &mut b, t, tb.is_none());
+        step(&w, &ec, &mut c, t, tc.is_none());
+        if t == 5_000 {
+            assert!(!b.warming() && !w.borrow().objects.contains_key("db/app/next"), "no claim before A has missed a renewal");
+        }
+        if t == 6_200 {
+            assert!(b.warming() && !c.warming(), "B's claim stored first: {} / {}", b.status(t), c.status(t));
+            assert_eq!(Claim::parse(&w.borrow().objects["db/app/next"].0), Some(Claim { node: "b".into(), epoch: 1 }));
+        }
+        tb = tb.or(b.serving(t).map(|_| t));
+        tc = tc.or(c.serving(t).map(|_| t));
+        if tb.is_some() {
+            break;
+        }
+    }
+    let tb = tb.unwrap();
+    assert!(tc.is_none() && tb >= 2_000 + 9_000 && tb <= 2_000 + 9_000 + 3_100, "B took it at {tb}, C {tc:?}");
+    assert!(!b.warming(), "it serves now");
+    // B stops in turn. C, alone, claims for epoch 2 over B's stale claim,
+    // warms, and takes it a lease after it first read B's last renewal.
+    let (mut took, mut warm) = (None, None);
+    for t in (tb + 100..tb + 30_000).step_by(100) {
+        step(&w, &ec, &mut c, t, true);
+        warm = warm.or(c.warming().then_some(t));
+        if c.serving(t).is_some() {
+            took = Some(t);
+            break;
+        }
+    }
+    let took = took.unwrap();
+    assert!(warm.is_some_and(|t| t + 4_000 < took), "C warmed from {warm:?}, took it at {took}");
+    assert!(took <= tb + 100 + 9_000 + 3_100, "C took it at {took}");
+    assert_eq!(Claim::parse(&w.borrow().objects["db/app/next"].0), Some(Claim { node: "c".into(), epoch: 2 }));
+
+    // With B's claim for epoch 3 there and B gone, C waits a lease more.
+    let mut d = Lease::new("app", "d", cfg());
+    let ed = NodeEnv::new(&w, 3);
+    let t0 = took + 100;
+    w.borrow_mut().objects.get_mut("db/app/next").unwrap().0 = Claim { node: "b".into(), epoch: 3 }.encode();
+    let mut td = None;
+    for t in (t0..t0 + 40_000).step_by(100) {
+        step(&w, &ed, &mut d, t, true);
+        if d.serving(t).is_some() {
+            td = Some(t);
+            break;
+        }
+    }
+    let td = td.unwrap();
+    assert!(td >= t0 + 2 * 9_000 && td <= t0 + 2 * 9_000 + 3_100, "D took it at {td}");
+}
+
 #[test]
 fn a_renewal_that_stored_but_was_not_answered_is_recognised() {
     let w: W = Rc::new(RefCell::new(World::new(3)));
@@ -455,6 +570,39 @@ fn an_old_owners_commit_that_stored_late_is_kept_and_the_seal_goes_after_it() {
     block_on(la3.append(&ea, b"two".to_vec())).unwrap();
     // ... but its next is refused.
     assert_eq!(block_on(la3.append(&ea, b"three".to_vec())), Err(Error::Deposed));
+}
+
+/// A node warming up restores while the owner still writes; before it
+/// serves it reads what came since, then seals: it holds every record, and
+/// the old owner's next commit is refused.
+#[test]
+fn a_database_restored_while_its_owner_writes_catches_up_before_its_seal() {
+    let w: W = Rc::new(RefCell::new(World::new(7)));
+    let (ea, eb) = (NodeEnv::new(&w, 0), NodeEnv::new(&w, 1));
+    let (mut la, _) = open(&ea, 1).unwrap();
+    for i in 0..3u8 {
+        block_on(la.append(&ea, vec![i])).unwrap();
+    }
+    let (mut lb, mut r) = block_on(Log::restore(&eb, DB, log::Config::default())).unwrap();
+    assert_eq!(r.payloads.len(), 3);
+    assert_eq!(w.borrow().history(DB).len(), 3, "a restore writes nothing");
+    // A commits 3 to 24 meanwhile: more than a window of reads.
+    for i in 3..25u8 {
+        block_on(la.append(&ea, vec![i])).unwrap();
+    }
+    r.payloads.clear();
+    block_on(lb.catch_up(&eb, &mut r)).unwrap();
+    assert_eq!(r.payloads, (3..25u8).map(|i| vec![i]).collect::<Vec<_>>());
+    // Nothing new: nothing more.
+    block_on(lb.catch_up(&eb, &mut r)).unwrap();
+    assert_eq!(r.payloads.len(), 22);
+    // One more slips in before the seal: the seal steps past it.
+    block_on(la.append(&ea, vec![25])).unwrap();
+    block_on(lb.seal(&eb, 2, &mut r)).unwrap();
+    assert_eq!(r.payloads.last(), Some(&vec![25]));
+    assert_eq!(block_on(la.append(&ea, vec![99])), Err(Error::Deposed));
+    block_on(lb.append(&eb, vec![26])).unwrap();
+    assert_eq!(w.borrow().history(DB), (0..27u8).map(|i| vec![i]).collect::<Vec<_>>());
 }
 
 #[test]
@@ -556,15 +704,31 @@ struct Shared {
     /// Reads answered: (real time, what the node held), checked against
     /// the store's history at that moment.
     reads: u64,
+    /// Each node's run now (its name), as the db task at its address would
+    /// answer another node's batch.
+    runs: Vec<String>,
+    /// Takeovers without waiting out the lease (a gone run).
+    early: u64,
 }
 
 async fn node(env: NodeEnv, run: u64, sh: Rc<RefCell<Shared>>, lease_ms: u64) {
     let me = format!("n{}-{run}", env.node);
-    let mut lease = Lease::new("app", &me, lease::Config { lease_ms });
+    let addr = |n: usize| format!("10.0.0.{n}:8091");
+    let mut lease = Lease::new("app", &me, lease::Config { lease_ms }).with_addr(Some(addr(env.node)));
+    sh.borrow_mut().runs[env.node] = me.clone();
     let mut db: Option<(Log, Vec<Vec<u8>>)> = None;
     let mut n = 0u64;
     let lcfg = log::Config { put_deadline_ms: 2_000, seal_tries: 16 };
     loop {
+        // The owner the lease names, asked: if another run answers at its
+        // address, that one is gone.
+        if let Some(o) = lease.elsewhere() {
+            let n = (0..sh.borrow().runs.len()).find(|&n| o.addr.as_deref() == Some(addr(n).as_str()));
+            if n.is_some_and(|n| sh.borrow().runs[n] != o.node) {
+                lease.owner_gone(&o.node);
+                sh.borrow_mut().early += 1;
+            }
+        }
         let _ = lease.step(&env, true).await;
         sh.borrow_mut().owner_until[env.node] = lease.valid_until().map(|t| env.real(t));
         if let Some(epoch) = lease.serving(env.now_ms()) {
@@ -613,7 +777,7 @@ async fn node(env: NodeEnv, run: u64, sh: Rc<RefCell<Shared>>, lease_ms: u64) {
     }
 }
 
-fn simulate(seed: u64, nodes: usize, steps: u64) -> (u64, u64, usize) {
+fn simulate(seed: u64, nodes: usize, steps: u64) -> (u64, u64, usize, u64) {
     let w: W = Rc::new(RefCell::new(World::new(seed)));
     {
         let mut w = w.borrow_mut();
@@ -624,7 +788,7 @@ fn simulate(seed: u64, nodes: usize, steps: u64) -> (u64, u64, usize) {
         w.yields = 3;
     }
     let lease_ms = 3_000;
-    let sh = Rc::new(RefCell::new(Shared { owner_until: vec![None; nodes], ..Default::default() }));
+    let sh = Rc::new(RefCell::new(Shared { owner_until: vec![None; nodes], runs: vec![String::new(); nodes], ..Default::default() }));
     let mut envs = Vec::new();
     let mut runs: Vec<Pin<Box<dyn Future<Output = ()>>>> = Vec::new();
     let mut run = 0;
@@ -691,18 +855,19 @@ fn simulate(seed: u64, nodes: usize, steps: u64) -> (u64, u64, usize) {
         let i = r.payloads[at..].iter().position(|x| x == p).unwrap_or_else(|| panic!("seed {seed}: an answered commit is lost"));
         at += i + 1;
     }
-    let reads = sh.borrow().reads;
-    (acked.len() as u64, reads, takeovers)
+    let (reads, early) = (sh.borrow().reads, sh.borrow().early);
+    (acked.len() as u64, reads, takeovers, early)
 }
 
 #[test]
 fn simulation_one_owner_at_a_time_and_no_answered_commit_lost() {
-    let mut totals = (0, 0, 0);
+    let mut totals = (0, 0, 0, 0);
     for seed in 1..=40 {
-        let (a, r, t) = simulate(seed * 7919, 3, 60_000);
-        totals = (totals.0 + a, totals.1 + r, totals.2 + t);
+        let (a, r, t, e) = simulate(seed * 7919, 3, 60_000);
+        totals = (totals.0 + a, totals.1 + r, totals.2 + t, totals.3 + e);
     }
-    std::println!("40 runs: {} commits answered, {} reads, {} takeovers", totals.0, totals.1, totals.2);
-    // The runs did something: commits, reads and takeovers.
-    assert!(totals.0 > 1_000 && totals.1 > 1_000 && totals.2 > 40, "{totals:?}");
+    std::println!("40 runs: {} commits answered, {} reads, {} takeovers, {} owners found gone", totals.0, totals.1, totals.2, totals.3);
+    // The runs did something: commits, reads, takeovers, and owners found
+    // gone by their addresses.
+    assert!(totals.0 > 1_000 && totals.1 > 1_000 && totals.2 > 40 && totals.3 > 10, "{totals:?}");
 }

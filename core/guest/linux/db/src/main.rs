@@ -1,5 +1,5 @@
 //! `db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT[&region=R] node=NAME
-//! [health=8091] [lease_ms=10000] [idle_s=300] [snap_every=1000]
+//! [health=8091] [lease_ms=5000] [idle_s=300] [snap_every=1000]
 //! [max_mib=64] [max_gib=10] [steps_k=100000] [peers=on|off] [addr=A.B.C.D:PORT]`
 //! (Cargo.toml): the machine's db task (`role=db`, `SQLSHARD.md`), a
 //! capability task.
@@ -42,6 +42,13 @@
 //!   to `max_mib=` of them kept in RAM, a database up to `max_gib=`. With
 //!   `region=` on its line the task also keeps chunks on the node's disk
 //!   (`db::disk`), each checked by its SHA-256 when read back.
+//! * **Failover** (`SQLSHARD.md`, "Failover, end to end"). A request
+//!   waits a lease and 2 s for its database to be taken. The lease of a run
+//!   that is provably gone is taken at once: another run answers at its
+//!   address (`peer::Reply::NotHere`), or it names this node's own address.
+//!   Of the nodes waiting out a lease, the one whose warm-up claim stored
+//!   restores the database meanwhile (`Shelf::warm`). `POST /drain` gives
+//!   every database up, for the next node to take at once.
 //! * **Health.** Its own TCP port (`health=`) answers `GET /health` 200,
 //!   `GET /db/NAME/health` 200 only while it serves database NAME, and
 //!   `GET /status` with every lease it knows of and the databases in
@@ -188,6 +195,11 @@ struct Held {
     reads: u64,
     turned: u64,
     unsent: u64,
+    /// The run the lease names, which another run answered for at its
+    /// address: gone (`Lease::owner_gone`), for the lease loop to tell.
+    gone: Option<String>,
+    /// This node holds the warm-up claim, and asked for the restore.
+    warming: bool,
 }
 
 /// A batch waiting for its group, and where its answer goes.
@@ -229,6 +241,8 @@ struct Entry {
     shelf: Option<Shelf>,
     queue: Vec<Waiting>,
     running: bool,
+    /// Restore it ahead of its lease (this node warms up to take it).
+    warm: bool,
     /// Its groups so far, and what their batches were answered.
     tally: Tally,
     /// The tally when the console last had it, and when (`now_us`).
@@ -313,6 +327,11 @@ struct State {
     pool: RefCell<BTreeMap<String, Vec<PeerConn>>>,
     /// Links from other nodes being served.
     sessions: Cell<u32>,
+    /// How long a lease lasts (`lease_ms=`), in ms.
+    lease_ms: u64,
+    /// Asked to give every database up (`POST /drain`): it takes none, and
+    /// releases each it holds once its group is done.
+    draining: Cell<bool>,
 }
 
 /// A link to another node's db task, set up.
@@ -338,7 +357,7 @@ fn quit(s: &str) -> ! {
 
 fn main() {
     let mut url = None;
-    let (mut node, mut health, mut lease_ms, mut idle_s, mut snap_every, mut max_mib, mut max_gib, mut steps_k) = (None, 8091u16, 10_000u64, 300u64, 1000u64, 64u64, 10u64, 100_000u64);
+    let (mut node, mut health, mut lease_ms, mut idle_s, mut snap_every, mut max_mib, mut max_gib, mut steps_k) = (None, 8091u16, 5_000u64, 300u64, 1000u64, 64u64, 10u64, 100_000u64);
     let (mut peers, mut addr) = (true, None);
     for a in rt::args().iter().skip(1) {
         let num = |v: &str, lo: u64, hi: u64| v.parse::<u64>().ok().filter(|n| (lo..=hi).contains(n)).unwrap_or_else(|| quit(&format!("{a}: out of range ({lo} to {hi})")));
@@ -413,6 +432,8 @@ fn main() {
         key: RefCell::new(None),
         pool: RefCell::new(BTreeMap::new()),
         sessions: Cell::new(0),
+        lease_ms,
+        draining: Cell::new(false),
     });
 
     let mut ex = Exec::new();
@@ -481,7 +502,11 @@ async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Con
         let names: Vec<String> = st.held.borrow().keys().cloned().collect();
         for name in &names {
             let l = ls.entry(name.clone()).or_insert_with(|| Lease::new(name, &me, cfg).with_addr(addr.clone()));
-            let (want, wake) = held(&st, name, |h| (now_us() < h.wanted_until, core::mem::take(&mut h.wake)));
+            let draining = st.draining.get();
+            let (want, wake, gone) = held(&st, name, |h| (now_us() < h.wanted_until && !draining, core::mem::take(&mut h.wake), h.gone.take()));
+            if let Some(g) = gone {
+                l.owner_gone(&g);
+            }
             if wake && l.serving(st.store.now_ms()).is_none() {
                 l.wake();
             }
@@ -501,19 +526,33 @@ async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Con
                     say(&l.status(now));
                 }
             }
-            // Idle: give it up, and the database's memory, so the leases
-            // renewed are those of the databases in use.
-            if l.serving(st.store.now_ms()).is_some() && idle(&st, name, idle_us) {
+            // This node warms up to take it, while a request waits for it:
+            // restore it ahead of the lease. Let go if the owner answers
+            // after all (no request waits), not once it is taken here.
+            let warming = l.warming() && want;
+            let was = held(&st, name, |h| core::mem::replace(&mut h.warming, warming));
+            if warming && !was {
+                warm_up(&st, name);
+            } else if was && !warming && l.serving(st.store.now_ms()).is_none() {
+                cool_down(&st, name);
+            }
+            // Idle, or drained: give it up, and the database's memory, so
+            // the leases renewed are those of the databases in use. Drained,
+            // it takes no new batch meanwhile (below), and goes once the
+            // group in flight is done.
+            let why = if draining { Some(String::from("drained")) } else { idle(&st, name, idle_us).then(|| format!("no request for {} s", idle_us / 1_000_000)) };
+            let quiet = st.dbs.borrow().get(name).is_none_or(|e| !e.running && e.queue.is_empty());
+            if let (true, Some(why), true) = (l.serving(st.store.now_ms()).is_some(), why, quiet) {
                 st.dbs.borrow_mut().remove(name);
                 held(&st, name, |h| h.serving = None);
                 match l.release(&st.store).await {
-                    Ok(()) => say(&format!("{name}: no request for {} s: its lease given up", idle_us / 1_000_000)),
-                    Err(e) => say(&format!("{name}: no request for {} s: its lease given up, but writing it failed ({e}); it runs out", idle_us / 1_000_000)),
+                    Ok(()) => say(&format!("{name}: {why}: its lease given up")),
+                    Err(e) => say(&format!("{name}: {why}: its lease given up, but writing it failed ({e}); it runs out")),
                 }
             }
             let now = st.store.now_ms();
             held(&st, name, |h| {
-                h.serving = l.serving(now).zip(l.valid_until()).map(|(e, u)| (e, u * 1000));
+                h.serving = l.serving(now).zip(l.valid_until()).map(|(e, u)| (e, u * 1000)).filter(|_| !draining);
                 if h.serving.is_some() {
                     h.wanted_until = 0;
                 }
@@ -532,6 +571,11 @@ async fn leases(st: Rc<State>, me: String, addr: Option<String>, cfg: lease::Con
         for n in gone {
             ls.remove(&n);
             st.held.borrow_mut().remove(&n);
+            // A restore ahead of a lease no one took here.
+            let mut dbs = st.dbs.borrow_mut();
+            if dbs.get(&n).is_some_and(|e| !e.running && e.queue.is_empty()) {
+                dbs.remove(&n);
+            }
         }
         prune_pool(&st);
         let next = ls
@@ -663,7 +707,10 @@ enum Routed {
 /// the answer is that it was certainly not run (`retry`: the owner had
 /// just lost the database, or could not be reached).
 async fn route(st: &Rc<State>, name: &str, req: &[u8]) -> Routed {
-    let give_up = now_us() + TAKE_WAIT_MS * 1000;
+    // Long enough for a lease to run out and be taken here, unless this
+    // node is drained (it takes none).
+    let hold_ms = if st.draining.get() { TAKE_WAIT_MS } else { TAKE_WAIT_MS + st.lease_ms };
+    let give_up = now_us() + hold_ms * 1000;
     // The lease is read at once at most once a request: when no owner is
     // known, or the one known did not run it.
     let mut woke = false;
@@ -698,6 +745,21 @@ async fn route(st: &Rc<State>, name: &str, req: &[u8]) -> Routed {
                     return Routed::There(b);
                 }
                 Sent::Reply(Reply::Retry(_)) => held(st, name, |h| h.turned += 1),
+                Sent::Reply(Reply::NotHere(by, _)) => {
+                    // Another run at the owner's address: the owner's run is
+                    // gone, and its lease need not be waited out.
+                    let gone = by != *node;
+                    if gone {
+                        say(&format!("{name}: {by} answers at {addr}, not {node}, which holds its lease: {node} is gone"));
+                    }
+                    held(st, name, |h| {
+                        h.turned += 1;
+                        if gone {
+                            h.gone = Some(node.clone());
+                            h.wake = true;
+                        }
+                    });
+                }
                 Sent::NotSent(e) => {
                     let tell = held(st, name, |sh| {
                         sh.unsent += 1;
@@ -737,7 +799,7 @@ async fn run_batch(st: &Rc<State>, name: &str, batch: Vec<Stmt>) -> Answer {
     let reply = Rc::new(Slot::default());
     {
         let mut dbs = st.dbs.borrow_mut();
-        let e = dbs.entry(name.to_string()).or_insert_with(|| Entry { shelf: Some(Shelf::new(name, st.cfg.clone())), queue: Vec::new(), running: false, tally: Tally::default(), told: (Tally::default(), now_us()) });
+        let e = dbs.entry(name.to_string()).or_insert_with(|| new_entry(st, name));
         e.queue.push(Waiting { batch, reply: reply.clone() });
         if !e.running {
             e.running = true;
@@ -745,6 +807,32 @@ async fn run_batch(st: &Rc<State>, name: &str, batch: Vec<Stmt>) -> Answer {
         }
     }
     Wait(reply).await
+}
+
+fn new_entry(st: &State, name: &str) -> Entry {
+    Entry { shelf: Some(Shelf::new(name, st.cfg.clone())), queue: Vec::new(), running: false, warm: false, tally: Tally::default(), told: (Tally::default(), now_us()) }
+}
+
+/// Restore database `name` ahead of its lease, in its worker.
+fn warm_up(st: &State, name: &str) {
+    let mut dbs = st.dbs.borrow_mut();
+    let e = dbs.entry(name.to_string()).or_insert_with(|| new_entry(st, name));
+    e.warm = true;
+    if !e.running {
+        e.running = true;
+        st.start.borrow_mut().push(name.to_string());
+    }
+}
+
+/// Let go of database `name`'s restore ahead of its lease: its owner
+/// answers after all.
+fn cool_down(st: &State, name: &str) {
+    if let Some(e) = st.dbs.borrow_mut().get_mut(name) {
+        e.warm = false;
+        if let Some(s) = e.shelf.as_mut() {
+            s.drop_warm();
+        }
+    }
 }
 
 async fn answer(link: &Link, a: &Answer) {
@@ -759,11 +847,26 @@ async fn worker(st: Rc<State>, name: String) {
             let mut dbs = st.dbs.borrow_mut();
             let e = dbs.get_mut(&name).unwrap();
             if e.queue.is_empty() {
-                e.running = false;
-                return;
+                let warm = core::mem::take(&mut e.warm) && serving(&st, &name).is_none();
+                if !warm {
+                    e.running = false;
+                    return;
+                }
+                (e.shelf.take().unwrap(), Vec::new())
+            } else {
+                (e.shelf.take().unwrap(), core::mem::take(&mut e.queue))
             }
-            (e.shelf.take().unwrap(), core::mem::take(&mut e.queue))
         };
+        if waiting.is_empty() {
+            // Warming up: restored ahead of the lease, nothing sealed.
+            match shelf.warm(&st.store).await {
+                Ok(Some(line)) => say(&format!("{name}: {line}")),
+                Ok(None) => {}
+                Err(e) => say(&format!("{name}: warming up: {e}")),
+            }
+            st.dbs.borrow_mut().get_mut(&name).unwrap().shelf = Some(shelf);
+            continue;
+        }
         let answers = match serving(&st, &name) {
             None => {
                 shelf.drop_db();
@@ -815,6 +918,10 @@ async fn worker(st: Rc<State>, name: String) {
             }
             Ok(None) => {}
             Err(e) => say(&format!("{name}: a snapshot: {e}")),
+        }
+        // Given up meanwhile (drained): out of memory now.
+        if serving(&st, &name).is_none() {
+            shelf.drop_db();
         }
         st.dbs.borrow_mut().get_mut(&name).unwrap().shelf = Some(shelf);
     }
@@ -1038,7 +1145,7 @@ async fn peer_session(st: Rc<State>, tcp: Tcp, cn: [u8; 32], mut inb: Vec<u8>) {
 async fn owner_batch(st: &Rc<State>, req: Request) -> Reply {
     held(st, &req.name, |h| h.used = now_us());
     if serving(st, &req.name).is_none() {
-        return Reply::Retry(wire::http_answer(&Answer::Retry(format!("{} does not serve {} now", st.me, req.name))));
+        return Reply::NotHere(st.me.clone(), wire::http_answer(&Answer::Retry(format!("{} does not serve {} now", st.me, req.name))));
     }
     let batch = match wire::parse_request(&req.body) {
         Ok(b) => b,
@@ -1083,6 +1190,39 @@ async fn answer_where(st: Rc<State>, link: Link) {
     link.shutdown();
 }
 
+/// `POST /drain` (`X-Lab-Drain: peer::drain_token(key, this run)`): take
+/// no database from now on, and give up each one held once its group in
+/// flight is done, so that the next node to want it takes it at once (a
+/// node about to be stopped). Answered once all are given up, or after a
+/// lease and 2 s; `/health` answers 503 from then on, for the balancer.
+async fn drain(st: &Rc<State>, req: &[u8]) -> (&'static str, String) {
+    let tag = req
+        .split(|&c| c == b'\n')
+        .filter_map(|l| core::str::from_utf8(l).ok())
+        .find_map(|l| l.trim_end_matches('\r').split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("x-lab-drain")).map(|(_, v)| v.trim().to_string()));
+    let key = st.key.borrow().clone();
+    match (key, tag) {
+        (Some(k), Some(t)) if peer::drain_ok(&k, &st.me, t.as_bytes()) => {}
+        (None, _) => return ("503 Service Unavailable", String::from("no cluster key yet: nothing can be checked\n")),
+        _ => return ("403 Forbidden", format!("give X-Lab-Drain: the HMAC-SHA256 of `lab-drain/1 {}` under the cluster's key, in hex\n", st.me)),
+    }
+    if !st.draining.replace(true) {
+        say("drained: taking no database, giving up each one held");
+    }
+    let t0 = now_us();
+    let until = t0 + (st.lease_ms + 2_000) * 1000;
+    loop {
+        let held: Vec<String> = st.held.borrow().iter().filter(|(_, h)| h.status.contains(": this node,")).map(|(n, _)| n.clone()).collect();
+        if held.is_empty() {
+            return ("200 OK", format!("drained: every database given up, in {} ms\n", (now_us() - t0) / 1000));
+        }
+        if now_us() >= until {
+            return ("503 Service Unavailable", format!("still held: {}\n", held.join(" ")));
+        }
+        exec::sleep_until(now_us() + 50_000).await;
+    }
+}
+
 /// `GET /health`, `GET /db/NAME/health` and `GET /status` on the health
 /// port, and links
 /// from other nodes (`LAB-PEER/1 ...`, `peer_session`).
@@ -1114,11 +1254,15 @@ async fn health_check(st: Rc<State>, tcp: Tcp) {
     }
     let line = inb.split(|&c| c == b'\r').next().and_then(|l| core::str::from_utf8(l).ok()).unwrap_or("");
     let path = line.strip_prefix("GET ").and_then(|r| r.strip_suffix(" HTTP/1.1").or_else(|| r.strip_suffix(" HTTP/1.0"))).unwrap_or("");
-    let (status, body) = if let Some(n) = path.strip_prefix("/db/").and_then(|r| r.strip_suffix("/health")).filter(|n| !n.is_empty() && !n.contains('/')) {
+    let (status, body) = if line == "POST /drain HTTP/1.1" {
+        drain(&st, &inb).await
+    } else if let Some(n) = path.strip_prefix("/db/").and_then(|r| r.strip_suffix("/health")).filter(|n| !n.is_empty() && !n.contains('/')) {
         match serving(&st, n) {
             Some(e) => ("200 OK", format!("serving {n}, epoch {e}\n")),
             None => ("503 Service Unavailable", format!("not serving {n}\n")),
         }
+    } else if path == "/health" && st.draining.get() {
+        ("503 Service Unavailable", String::from("draining\n"))
     } else if path == "/health" {
         ("200 OK", String::from("up\n"))
     } else if path == "/status" {
@@ -1141,7 +1285,12 @@ async fn health_check(st: Rc<State>, tcp: Tcp) {
         }
         for (n, e) in st.dbs.borrow().iter() {
             let mem = e.shelf.as_ref().and_then(|x| x.memory()).map_or(String::new(), |(changed, cached)| format!("; {} KiB of pages changed since its table, {} KiB of its chunks cached", changed >> 10, cached >> 10));
-            s.push_str(&format!("db {n}: {}, {} waiting, {}{mem}\n", if e.shelf.as_ref().is_none_or(|x| x.is_open()) { "in memory" } else { "not loaded" }, e.queue.len(), e.tally));
+            s.push_str(&format!("db {n}: {}, {} waiting, {}{mem}\n", match e.shelf.as_ref() {
+                None => "in memory",
+                Some(x) if x.is_open() => "in memory",
+                Some(x) if x.is_warm() => "warmed up ahead of its lease",
+                Some(_) => "not loaded",
+            }, e.queue.len(), e.tally));
         }
         ("200 OK", s)
     } else {

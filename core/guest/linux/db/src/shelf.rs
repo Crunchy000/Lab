@@ -78,11 +78,24 @@ struct Open {
     last_fault: Option<u64>,
 }
 
+/// A database restored ahead of its lease (`dbshard::lease`, "One node
+/// warms up"): its log unsealed, so `ensure` reads what came since, then
+/// seals.
+struct Warm {
+    log: Log,
+    img: Image,
+    base: u64,
+    /// When it was restored, and how long that took.
+    at: u64,
+    ms: u64,
+}
+
 pub struct Shelf {
     /// `db/NAME/`.
     prefix: String,
     cfg: Config,
     open: Option<Open>,
+    warm: Option<Warm>,
     /// What happened worth a line in the task's log (a restore), for the
     /// task to take (`note`).
     note: Option<String>,
@@ -90,7 +103,7 @@ pub struct Shelf {
 
 impl Shelf {
     pub fn new(name: &str, cfg: Config) -> Shelf {
-        Shelf { prefix: alloc::format!("db/{name}/"), cfg, open: None, note: None }
+        Shelf { prefix: alloc::format!("db/{name}/"), cfg, open: None, warm: None, note: None }
     }
 
     /// The line to log about the last group, if any (a restore).
@@ -113,24 +126,35 @@ impl Shelf {
         self.open = None;
     }
 
-    /// The database, current under `epoch`: kept if this node held it and
-    /// no one wrote since, else restored from the store; its log sealed.
-    async fn ensure<E: Env>(&mut self, env: &E, epoch: u64) -> Result<(), String> {
-        if let Some(o) = &mut self.open {
-            if o.log.epoch() == epoch {
-                return Ok(());
-            }
-            match o.log.reseal(env, epoch).await {
-                Ok(true) => return Ok(()),
-                Ok(false) => self.open = None,
-                Err(e) => {
-                    self.open = None;
-                    return Err(err(&e));
-                }
-            }
+    /// Whether it is restored ahead of its lease.
+    pub fn is_warm(&self) -> bool {
+        self.warm.is_some()
+    }
+
+    /// Let go of a restore ahead of a lease (the owner answers after all).
+    pub fn drop_warm(&mut self) {
+        self.warm = None;
+    }
+
+    /// Restore the database ahead of taking its lease, sealing nothing:
+    /// the table's root and leaves, the records after it, page 1's chunk.
+    /// Nothing if it is in memory already. Its line for the log, if it ran.
+    pub async fn warm<E: Env>(&mut self, env: &E) -> Result<Option<String>, String> {
+        if self.open.is_some() || self.warm.is_some() {
+            return Ok(None);
         }
         let t0 = env.now_ms();
-        let (log, r) = Log::open(env, &self.prefix, epoch, self.cfg.log).await.map_err(|e| err(&e))?;
+        let (log, r) = Log::restore(env, &self.prefix, self.cfg.log).await.map_err(|e| err(&e))?;
+        let (img, what, changed) = self.image_of(env, &r).await?;
+        let ms = env.now_ms().saturating_sub(t0);
+        let line = alloc::format!("warmed up ahead of its lease: {what}, {} records after it ({changed} bytes), {} bytes, in {ms} ms", r.payloads.len(), img.size());
+        self.warm = Some(Warm { log, img, base: r.base, at: env.now_ms(), ms });
+        Ok(Some(line))
+    }
+
+    /// The image `r` restores, with the node's disk cache under it and page
+    /// 1's chunk in it; what it was restored from, and the records' bytes.
+    async fn image_of<E: Env>(&self, env: &E, r: &log::Restored) -> Result<(Image, String, usize), String> {
         let lim = self.cfg.limits;
         let (mut img, what) = match &r.image {
             None => (Image::new(Table::empty(), lim.cache_bytes, lim.max_bytes), "no snapshot".to_string()),
@@ -156,6 +180,70 @@ impl Shelf {
             let b = table::fetch(env, &self.prefix, &h).await.map_err(|e| err(&e))?;
             img.fill(&h, b)?;
         }
+        Ok((img, what, changed))
+    }
+
+    /// The warmed-up database under `epoch`: what came since it was
+    /// restored, then the seal. `None` if there was none to use, or using
+    /// it failed (restored from the store instead).
+    async fn from_warm<E: Env>(&mut self, env: &E, epoch: u64) -> Option<Open> {
+        let Warm { mut log, mut img, base, at, ms } = self.warm.take()?;
+        let t0 = env.now_ms();
+        let mut out = log::Restored::default();
+        let done = async {
+            log.catch_up(env, &mut out).await.map_err(|e| err(&e))?;
+            log.seal(env, epoch, &mut out).await.map_err(|e| err(&e))?;
+            let mut changed = 0;
+            for p in &out.payloads {
+                pages::apply_image(&mut img, p)?;
+                changed += p.len();
+            }
+            Ok::<usize, String>(changed)
+        }
+        .await;
+        let changed = match done {
+            Ok(c) => c,
+            Err(e) => {
+                self.note = Some(alloc::format!("its warm-up could not be used ({e}): restored from the store"));
+                return None;
+            }
+        };
+        let size = img.size();
+        let db = Db::open_image(img, self.cfg.limits).ok()?;
+        let _ = pages::take(db.file());
+        self.note = Some(alloc::format!(
+            "restored under epoch {epoch}: warmed up {} ms before (in {ms} ms), {} records since ({changed} bytes), {size} bytes, in {} ms",
+            t0.saturating_sub(at),
+            out.payloads.len(),
+            env.now_ms().saturating_sub(t0)
+        ));
+        Some(Open { db, log, snapped: base, ahead: 0, last_fault: None })
+    }
+
+    /// The database, current under `epoch`: kept if this node held it and
+    /// no one wrote since, else restored from the store; its log sealed.
+    async fn ensure<E: Env>(&mut self, env: &E, epoch: u64) -> Result<(), String> {
+        if let Some(o) = &mut self.open {
+            if o.log.epoch() == epoch {
+                return Ok(());
+            }
+            match o.log.reseal(env, epoch).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => self.open = None,
+                Err(e) => {
+                    self.open = None;
+                    return Err(err(&e));
+                }
+            }
+        }
+        if let Some(o) = self.from_warm(env, epoch).await {
+            self.open = Some(o);
+            return Ok(());
+        }
+        let t0 = env.now_ms();
+        let (log, r) = Log::open(env, &self.prefix, epoch, self.cfg.log).await.map_err(|e| err(&e))?;
+        let lim = self.cfg.limits;
+        let (img, what, changed) = self.image_of(env, &r).await?;
         self.note = Some(alloc::format!(
             "restored under epoch {epoch}: {what}, {} records after it ({changed} bytes), {} bytes, in {} ms",
             r.payloads.len(),

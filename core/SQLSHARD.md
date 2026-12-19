@@ -54,7 +54,7 @@ no std: the db task carries it out).
 ### The lease (`dbshard::lease`)
 
 * **The owner** writes the lease object again every third of the lease
-  (10 s by default), `renewal` one higher, each time only if it is still
+  (5 s by default; 10 s until December 2026), `renewal` one higher, each time only if it is still
   the version it wrote last (`If-Match`). It counts itself the owner until
   the lease, less an eighth, has passed since it *sent* the last renewal
   that stored. A renewal that finds another version there was deposed and
@@ -131,23 +131,35 @@ the node's own; a new owner sealing and the old one refused; an old
 owner's commit that stored late kept, with the seal after it; a seal
 stepping past two records an old owner adds while it seals; restores from
 the newest good snapshot, from an older one when the newest is damaged,
-and refused, naming the object, on a damaged, missing or swapped record.
+and refused, naming the object, on a damaged, missing or swapped record;
+a lease whose owner's run is gone taken at once (told so, or at this
+node's own address), and waited out when another run is named or there is
+no proof; of the nodes waiting, one warm-up claim, no claim before the
+owner misses a renewal, the others waiting a lease more for its node, and
+a stale claim replaced; a database restored while its owner writes, caught
+up and sealed past a record that slips in.
 
 Then a simulation, 40 runs of three nodes: clocks at rates up to 6% apart,
 store calls interleaved at random, 3% failing before and 3% after taking
 effect, 2% of answers up to 3 s late, nodes cut off from the store for up
 to four leases while still running, and nodes restarted with nothing in
-memory. It checks at every step that at most one node counts itself the
+memory; a restarted node is at its old address, so the others, asking
+the owner a lease names, find another run there and take the lease at once
+(about 460 times in all). It checks at every step that at most one node counts itself the
 owner, at every read that the node holds exactly the store's history, at
 every answered commit that the node's history is the store's, and at the
 end that every answered commit is in the history in the order answered.
 About 11,000 commits, 11,000 reads and 1,700 takeovers in all.
 
-`planted.py` plants seven bugs, each of which the tests must catch: a
-takeover after half a lease, a lease counted from the answer instead of
-from sending, no margin for clock rates, a database opened without a seal,
-a taken number counted as the node's own commit, a restore that ignores
-the chain, and a restore past a missing record.
+`planted.py` plants bugs each of which the tests must catch (17 with the
+page table's, below): a takeover after half a lease, a lease counted from
+the answer instead of from sending, no margin for clock rates, a lease
+taken as gone when any run is said to be, every other node's lease
+counted as gone whatever its address, a takeover that does not give the
+warming node its lease first, a database opened without a seal, a warmed
+database served without the records since, a taken number counted as the
+node's own commit, a restore that ignores the chain, and a restore past a
+missing record.
 
 ## How it runs on the capability ABI
 
@@ -211,7 +223,7 @@ C functions it calls (the heap, string functions) are Rust's
   reading it every 100 ms).
 
 ```text
-abi=cap db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT node=NAME [health=8091] [lease_ms=10000] [idle_s=300] [snap_every=1000] [max_mib=64] [max_gib=10] [steps_k=100000]
+abi=cap db s3://BUCKET[/PREFIX]?endpoint=A.B.C.D:PORT node=NAME [health=8091] [lease_ms=5000] [idle_s=300] [snap_every=1000] [max_mib=64] [max_gib=10] [steps_k=100000]
     [peers=on|off] [addr=A.B.C.D:PORT]
     role=db tcp=own [region=MiB] net=8091 out=A.B.C.D:PORT,subnet:8091 env=/secrets/T/db.env
 ```
@@ -333,14 +345,40 @@ per-function or per-database configuration at the balancer and scales to
 any number of databases; `/db/NAME/health` is there for a person or a
 script asking where a database is.
 
-**Failover, end to end.** The owner dies. The next database call on
-another node finds its link refused or unanswered, so that node reads the
-lease, and takes it once it has seen that version stay for a whole lease
-by its own clock (10 s by default); then it restores the database and
-serves it. Calls meanwhile are answered `retry` after 2 s, which the
-bindings try again. About 10 to 15 s from the first call after the death.
-A database nobody calls has nothing to fail over: it is taken at its next
-call, and one whose owner gave it up idle is taken at once.
+**Failover, end to end** (matt, 2026-12-19: "Anything we can do to speed
+up the fail over?"; before, 10 to 20 s on EC2). The owner dies. The next
+database call on another node finds its link refused or unanswered, so
+that node reads the lease, and takes it once it has seen that version
+stay for a whole lease by its own clock (5 s by default); then it serves
+it. A call waits that long for it (a lease and 2 s), so the run sees no
+`retry` in an ordinary failover. Faster in three cases:
+
+* **Drained** (a deploy, a planned stop): `POST /drain` on the health
+  port, with `X-Lab-Drain:` the HMAC-SHA256 of `lab-drain/1 RUN` under the
+  cluster's key (RUN: the db task's name in leases, on its first log
+  line). It takes no database from then on, gives each one up (lasting
+  0 ms) once its group in flight is done, answers when all are, and its
+  `/health` answers 503 for the balancer. The next call on any node takes
+  each at once: on QEMU 0.1 s.
+* **The owner's run is provably gone**: another run of a db task answers
+  at the address its lease names (`N`, not served here, by run NODE), or
+  the lease names this node's own address but an earlier run (the machine
+  restarted). Its lease is taken without waiting it out: on QEMU 0.25 to
+  0.4 s. Addresses in leases must each be one node's own (as `addr=` and
+  the default are). An owner that is only silent may be cut off and still
+  serving, so it gets its whole lease.
+* **Warmed up**: of the nodes waiting, the one whose claim stores
+  (`db/NAME/next`, `node=RUN epoch=E`, once it has seen the owner miss a
+  renewal) restores the database while the lease runs out, sealing
+  nothing; when it takes the lease it reads only the records since, then
+  seals (`Log::restore`, `catch_up`, `seal`). The others give it one more
+  lease first, so only one node warms each database. One put per takeover;
+  never renewed; a claim for an older epoch is stale and replaced.
+
+On QEMU against moto with `lease_ms=3000`, a dead owner's database was
+served again 3.2 s after the first call. A database nobody calls has
+nothing to fail over: it is taken at its next call, and one whose owner
+gave it up idle is taken at once.
 
 **A cold start** (the first call after the lease was given up, or on a
 node that never held it): the lease taken at once (one read, one put),
